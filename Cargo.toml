@@ -1,0 +1,60 @@
+[package]
+name = "dual-commander"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"   # egui 0.37 and sysinfo 0.40 need 1.95
+description = "Fast, cross-platform, dual-pane file manager in the spirit of Total Commander"
+license = "MIT"
+default-run = "dual-commander"
+
+[[bin]]
+name = "dual-commander"
+path = "src/main.rs"
+
+[dependencies]
+# GUI: egui + eframe with the OpenGL (glow) backend. glow is lighter than wgpu
+# and works on older GPUs / VMs / remote desktops.
+eframe = { version = "0.37", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "system_fonts",
+    "x11",
+    "wayland",
+    "persistence",
+    "clipboard",
+    "links",
+] }
+# Depending on winit directly (with default features) turns on client-side
+# window decorations on Wayland, which eframe only enables in its default set.
+winit = "0.30.13"
+serde = { version = "1", features = ["derive"] }
+
+# Mounted drives / volumes and their free space.
+sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "7"
+
+# Lister (file viewer): memory-mapped large files, fast scanning, search, encodings, images.
+memmap2 = "0.9"
+memchr = "2"
+regex = "1"
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico", "tiff"] }
+
+# File operations.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+trash = "5"
+open = "5"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Keep debug builds usable: optimise dependencies (egui, image decoders, regex).
+[profile.dev.package."*"]
+opt-level = 2

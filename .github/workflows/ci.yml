@@ -1,0 +1,187 @@
+# CI/CD for Dual Commander.
+#
+# Pull request to master:  format check + clippy + tests on Linux, Windows and macOS.
+# Push to master:          the same checks, then the Linux / Windows / macOS packages
+#                          (downloadable from the run's "Artifacts" section).
+#                          If the version in Cargo.toml has no release yet, a GitHub
+#                          release "v<version>" is created with the commit messages
+#                          since the previous release and the three packages attached.
+#
+# So releasing = changing `version` in Cargo.toml and merging that to master.
+# Packaging lives in .github/scripts/package.sh, release notes in release-notes.sh.
+
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  # "Run workflow" button: checks + packages for any branch (never a release).
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a PR cancels its older run; master runs never cancel each other.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test
+
+  version:
+    name: Version
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      label: ${{ steps.v.outputs.label }}
+      release: ${{ steps.v.outputs.release }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # all tags
+      - id: v
+        name: Is this a new version?
+        run: |
+          version="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error file=Cargo.toml::Cannot read the package version"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            release=false
+            label="$version-dev.${GITHUB_SHA::7}"
+          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/master ]; then
+            release=true
+            label="$version"
+          else
+            release=false
+            label="$version-dev.${GITHUB_SHA::7}"
+          fi
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          {
+            echo "version=$version"
+            echo "label=$label"
+            echo "release=$release"
+            echo "prerelease=$prerelease"
+          } >>"$GITHUB_OUTPUT"
+          if [ "$release" = true ]; then
+            echo "### New version $version: release v$version will be created" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Build $label (v$version is already released; no new release)" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+  package:
+    name: Package (${{ matrix.platform }})
+    needs: [fmt, test, version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest available Ubuntu: the binary needs the glibc of the build
+          # machine or newer (22.04 = glibc 2.35: Ubuntu 22.04+, Debian 12+, Fedora 36+).
+          - platform: linux
+            os: ubuntu-22.04
+          - platform: windows
+            os: windows-latest
+          - platform: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+      - name: Build and package
+        shell: bash
+        run: bash .github/scripts/package.sh ${{ matrix.platform }} "${{ needs.version.outputs.label }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dual-commander-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: [version, package]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # history and tags for the release notes
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dual-commander-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          ls -l dist
+          count="$(find dist -type f | wc -l)"
+          if [ "$count" -ne 3 ]; then
+            echo "::error::Expected 3 packages in dist/, found $count"
+            exit 1
+          fi
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists; nothing to do"
+            exit 0
+          fi
+          bash .github/scripts/release-notes.sh "$VERSION" >notes.md
+          cat notes.md >>"$GITHUB_STEP_SUMMARY"
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$tag" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "Dual Commander $VERSION" \
+            --notes-file notes.md \
+            "${flags[@]}"
