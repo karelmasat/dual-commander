@@ -121,7 +121,12 @@ Platform notes:
   are GUI-subsystem executables (no console window).
 * **macOS**: `cargo build --release`; Cmd works like Ctrl for all shortcuts.
   Use the Fn key (or enable "Use F1, F2, etc. keys as standard function keys")
-  for F-keys.
+  for F-keys. The menu is in the macOS menu bar at the top of the screen, with
+  About and Quit in the application menu. Its items show no shortcut keys:
+  macOS would act on a menu shortcut before the Total Commander key handling
+  sees the key. The standard Cmd+Q (quit) and Cmd+H (hide) of the application
+  menu take precedence over Ctrl+Q and Ctrl+H, so use the Control key for those
+  two.
 
 ## Keyboard shortcuts
 
@@ -194,6 +199,7 @@ size or zoom, `Esc` close.
 | `src/main.rs` | Entry point, command-line flags, window options |
 | `src/app.rs` | Application state, TC key map, all actions |
 | `src/app_ui.rs` | Drawing: menu, drive bars, panels, command line, progress |
+| `src/menu.rs`, `src/native_menu.rs` | Main menu contents; the macOS menu bar |
 | `src/panel.rs` | Panel / tab state: cursor, selection, history, filters |
 | `src/listing.rs` | Directory, zip-archive and list sources, sorting |
 | `src/ops.rs` | Background copy / move / delete / pack / unpack |

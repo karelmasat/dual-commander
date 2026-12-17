@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Help,
+    About,
     Reread,
     CompareDirs,
     View,
@@ -187,6 +188,10 @@ pub struct App {
     pub(crate) size_jobs: Vec<SizeJob>,
     pub(crate) now: f64,
     pub(crate) ctx: egui::Context,
+    /// macOS: the main menu in the system menu bar. `None` in the tests (and if it
+    /// could not be built), which then show the in-window menu as on other systems.
+    #[cfg(target_os = "macos")]
+    pub(crate) native_menu: Option<crate::native_menu::NativeMenu>,
 }
 
 impl App {
@@ -197,7 +202,14 @@ impl App {
             .unwrap_or_default();
         // Command line: dual-commander [left] [right]
         let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-        Self::with_state(cc.egui_ctx.clone(), st, &args)
+        let app = Self::with_state(cc.egui_ctx.clone(), st, &args);
+        #[cfg(target_os = "macos")]
+        let app = {
+            // If the native menu cannot be built, the in-window menu is shown instead.
+            let native_menu = crate::native_menu::NativeMenu::install(&cc.egui_ctx, app.menu_model()).ok();
+            Self { native_menu, ..app }
+        };
+        app
     }
 
     /// Build the application from persisted state (also used by the tests,
@@ -267,6 +279,8 @@ impl App {
             size_jobs: Vec::new(),
             now: 0.0,
             ctx,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
         }
     }
 
@@ -936,6 +950,13 @@ impl App {
         let sh = self.settings.show_hidden;
         match a {
             Action::Help => self.dialog = Some(Dialog::Help),
+            Action::About => self.info(
+                "About Dual Commander",
+                format!(
+                    "Dual Commander {}\n\nA fast dual-pane file manager with Total Commander keyboard shortcuts.\nWritten in Rust with egui.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            ),
             Action::Reread => {
                 self.reload(side);
                 self.flash("Reread");

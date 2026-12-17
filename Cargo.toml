@@ -46,6 +46,10 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 trash = "5"
 open = "5"
 
+# macOS: the main menu goes into the system menu bar at the top of the screen.
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.22", default-features = false }
+
 [dev-dependencies]
 tempfile = "3"
 

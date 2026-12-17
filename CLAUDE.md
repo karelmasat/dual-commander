@@ -25,7 +25,7 @@ cargo check --target x86_64-apple-darwin
 docker run --rm -v "$PWD":/repo -w /repo rhysd/actionlint:latest   # lint workflow changes
 ```
 
-Platform-specific code is selected with `#[cfg(windows)]`, `#[cfg(unix)]` and `#[cfg(target_os = "macos")]` (in `drives.rs`, `listing.rs`, `util.rs`, `viewer.rs` and `ops.rs`), so a change that touches those must pass `cargo check` for the other targets too.
+Platform-specific code is selected with `#[cfg(windows)]`, `#[cfg(unix)]` and `#[cfg(target_os = "macos")]` (in `drives.rs`, `listing.rs`, `util.rs`, `viewer.rs`, `ops.rs`, `app.rs`, `app_ui.rs` and the macOS-only `native_menu.rs`), so a change that touches those must pass `cargo check` for the other targets too.
 
 ## Testing (mandatory)
 
@@ -97,6 +97,10 @@ TC-style keys can't go through normal egui focus handling. egui would steal Tab 
 
 ### Actions and dialogs
 - Menus, function-key buttons, context menus and keys all go through `App::action(ctx, Action)` (`app.rs`). Add new features as an `Action` variant and dispatch them from there.
+- The main menu is described once, as data, in `App::menu_model` (`menu.rs`). Add menu entries there, not in drawing code:
+  - Linux and Windows: `App::menu_bar` draws it as an egui menu bar inside the window.
+  - macOS: `native_menu.rs` puts it into the system menu bar with `muda`. About and Quit move to the application menu (`menu::macos_menus`). Clicks arrive over a channel and go through `App::menu_clicked`, which ignores them while a dialog is open. The native items have no key equivalents: macOS would match them before `hook_input`, bypassing the TC key map.
+  - The tests have no native menu (it needs NSApp on the main thread), so on macOS they draw the in-window menu too.
 - Dialogs (`dialogs.rs`) never touch `App` directly:
   1. `App::dialog_ui` takes `self.dialog` out of the app.
   2. `dialogs::show` returns a `DlgOut`.

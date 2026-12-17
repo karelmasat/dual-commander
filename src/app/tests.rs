@@ -8,6 +8,7 @@
 use super::*;
 use crate::config::TabState;
 use crate::dialogs::InputDialog;
+use crate::menu::{Menu, MenuItem};
 use eframe::egui::{FontId, PointerButton, Pos2, RawInput};
 use std::fs;
 use std::time::{Duration, Instant};
@@ -1285,4 +1286,128 @@ fn settings_survive_a_save_and_restore() {
     assert_eq!(restored.panels[0].tabs[0].sort, SortMode::Size);
     assert_eq!(restored.hotlist, [h.right.clone()]);
     assert_eq!(restored.panels[1].tab().loc.fs_dir(), h.right);
+}
+
+// ------------------------------------------------------------------ main menu
+
+/// The label and check mark of the main menu item that runs `a`.
+fn menu_entry(app: &App, a: Action) -> (String, Option<bool>) {
+    app.menu_model()
+        .into_iter()
+        .flat_map(|m| m.items)
+        .find_map(|it| match it {
+            MenuItem::Item {
+                label, action, checked, ..
+            } if action == a => Some((label, checked)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no menu item for {a:?}"))
+}
+
+fn is_mkdir_dialog(app: &App) -> bool {
+    matches!(&app.dialog, Some(Dialog::Input(d)) if matches!(d.kind, InputKind::Mkdir))
+}
+
+#[test]
+fn menu_check_marks_and_labels_follow_the_state() {
+    let mut h = harness();
+    let hidden = h.app.settings.show_hidden;
+    assert_eq!(menu_entry(&h.app, Action::ViewFull), ("Full".into(), Some(true)));
+    assert_eq!(menu_entry(&h.app, Action::ViewBrief).1, Some(false));
+    assert_eq!(
+        menu_entry(&h.app, Action::SortName),
+        ("Sort by name ↑".into(), Some(true))
+    );
+    assert_eq!(
+        menu_entry(&h.app, Action::SortSize),
+        ("Sort by size".into(), Some(false))
+    );
+    assert_eq!(menu_entry(&h.app, Action::QuickView).1, Some(false));
+    assert_eq!(menu_entry(&h.app, Action::ToggleHidden).1, Some(hidden));
+    assert_eq!(
+        menu_entry(&h.app, Action::Reread).1,
+        None,
+        "a plain item has no check mark"
+    );
+
+    h.press(Key::F1, CTRL); // brief view
+    h.press(Key::F3, CTRL); // sort by name, descending
+    h.press(Key::H, CTRL); // hidden files
+    h.press(Key::Q, CTRL); // quick view
+    assert_eq!(menu_entry(&h.app, Action::ViewBrief).1, Some(true));
+    assert_eq!(menu_entry(&h.app, Action::ViewFull).1, Some(false));
+    assert_eq!(
+        menu_entry(&h.app, Action::SortName),
+        ("Sort by name ↓".into(), Some(true))
+    );
+    assert_eq!(menu_entry(&h.app, Action::ToggleHidden).1, Some(!hidden));
+    assert_eq!(menu_entry(&h.app, Action::QuickView).1, Some(true));
+}
+
+#[test]
+fn menu_about_shows_the_version() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.app.menu_clicked(&ctx, Action::About);
+    match &h.app.dialog {
+        Some(Dialog::Message { title, text }) => {
+            assert_eq!(title, "About Dual Commander");
+            assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        }
+        _ => panic!("About opens no message box"),
+    }
+}
+
+#[test]
+fn menu_clicks_wait_for_the_open_dialog() {
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.app.menu_clicked(&ctx, Action::Mkdir);
+    assert!(is_mkdir_dialog(&h.app), "a menu click runs its action");
+    // The macOS menu bar stays clickable over a dialog: a click must not replace it.
+    h.app.menu_clicked(&ctx, Action::About);
+    assert!(is_mkdir_dialog(&h.app));
+    h.press(Key::Escape, NONE);
+    assert!(h.app.dialog.is_none());
+    h.app.menu_clicked(&ctx, Action::About);
+    assert!(matches!(h.app.dialog, Some(Dialog::Message { .. })));
+}
+
+#[test]
+fn macos_menu_bar_has_about_and_quit_only_in_the_application_menu() {
+    let h = harness();
+    let full = h.app.menu_model();
+    let mac = crate::menu::macos_menus(full.clone());
+    let titles = |ms: &[Menu]| ms.iter().map(|m| m.title).collect::<Vec<_>>();
+    assert_eq!(titles(&mac), titles(&full), "every menu stays");
+    let app_menu_item = |it: &MenuItem| {
+        matches!(
+            it,
+            MenuItem::Item {
+                action: Action::About | Action::Quit,
+                ..
+            }
+        )
+    };
+    for m in &mac {
+        assert!(!m.items.iter().any(app_menu_item), "{}", m.title);
+        let sep = |it: Option<&MenuItem>| matches!(it, Some(MenuItem::Separator));
+        assert!(
+            !sep(m.items.first()) && !sep(m.items.last()),
+            "{}: separator at an end",
+            m.title
+        );
+        assert!(
+            !m.items.windows(2).any(|w| sep(w.first()) && sep(w.get(1))),
+            "{}: two separators in a row",
+            m.title
+        );
+    }
+    let actions = |ms: Vec<Menu>| {
+        ms.into_iter()
+            .flat_map(|m| m.items)
+            .filter(|it| !matches!(it, MenuItem::Separator) && !app_menu_item(it))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(actions(mac), actions(full), "all other items stay, in order");
 }

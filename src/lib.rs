@@ -12,7 +12,10 @@ pub mod dialogs;
 pub mod drives;
 pub mod icon;
 pub mod listing;
+mod menu;
 pub mod multirename;
+#[cfg(target_os = "macos")]
+mod native_menu;
 pub mod ops;
 pub mod panel;
 pub mod search;

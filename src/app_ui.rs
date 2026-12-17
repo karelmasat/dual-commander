@@ -6,6 +6,7 @@ use crate::config::{SortMode, ViewMode};
 use crate::dialogs::{self, DlgOut};
 use crate::drives::{self, DriveKind};
 use crate::listing::{Entry, Location};
+use crate::menu::MenuItem;
 use crate::ops::{Answer, OpKind};
 use crate::panel::ShowFilter;
 use crate::theme::{self, Colors};
@@ -81,9 +82,13 @@ impl App {
         self.process_keys(&ctx);
         self.poll(&ctx);
 
-        egui::Panel::top("menu_bar").show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| self.menu_bar(ui));
-        });
+        #[cfg(target_os = "macos")]
+        self.native_menu_clicks(&ctx);
+        if !self.native_menu_shown() {
+            egui::Panel::top("menu_bar").show(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| self.menu_bar(ui));
+            });
+        }
         if self.settings.show_function_keys {
             egui::Panel::bottom("fkeys").show(ui, |ui| self.fkey_bar(ui));
         }
@@ -99,6 +104,8 @@ impl App {
         self.viewers_ui(&ctx);
         self.drag_ui(&ctx);
         self.dropped_files(&ctx);
+        #[cfg(target_os = "macos")]
+        self.native_menu_sync();
         ctx.request_repaint_after(Duration::from_millis(1000));
     }
 
@@ -190,171 +197,68 @@ impl App {
 
     // ------------------------------------------------------------ menu
 
+    /// Whether the main menu is in the macOS menu bar instead of the window.
+    #[cfg(target_os = "macos")]
+    fn native_menu_shown(&self) -> bool {
+        self.native_menu.is_some()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn native_menu_shown(&self) -> bool {
+        false
+    }
+
+    /// The in-window menu bar (Linux, Windows; macOS when there is no native menu).
     fn menu_bar(&mut self, ui: &mut Ui) {
-        let act: std::cell::Cell<Option<Action>> = std::cell::Cell::new(None);
-        let item = |ui: &mut Ui, label: &str, key: &str, a: Action| {
-            if ui.add(egui::Button::new(label).shortcut_text(key)).clicked() {
-                act.set(Some(a));
-                ui.close();
-            }
-        };
-        let sel = |ui: &mut Ui, label: &str, key: &str, on: bool, a: Action| {
-            if ui
-                .add(egui::Button::new(label).selected(on).shortcut_text(key))
-                .clicked()
-            {
-                act.set(Some(a));
-                ui.close();
-            }
-        };
-        let s = &self.settings;
-        let t = self.tab();
-        let (view, sort, desc, show) = (t.view, t.sort, t.sort_desc, t.show_filter.clone());
-        let hidden = s.show_hidden;
-        let dark = s.dark_mode;
-        let qv = self.quick_view;
-        ui.menu_button("Files", |ui| {
-            item(ui, "View", "F3", Action::View);
-            item(ui, "Edit", "F4", Action::Edit);
-            item(ui, "Edit new file…", "Shift+F4", Action::EditNew);
-            ui.separator();
-            item(ui, "Copy…", "F5", Action::Copy);
-            item(ui, "Move / rename…", "F6", Action::Move);
-            item(ui, "Rename in place", "Shift+F6", Action::RenameInline);
-            item(ui, "New folder…", "F7", Action::Mkdir);
-            item(ui, "Delete", "F8", Action::Delete);
-            item(ui, "Delete permanently", "Shift+F8", Action::DeletePermanent);
-            ui.separator();
-            item(ui, "Pack (zip)…", "Alt+F5", Action::Pack);
-            item(ui, "Unpack…", "Alt+F9", Action::Unpack);
-            item(ui, "Multi-Rename tool…", "Ctrl+M", Action::MultiRename);
-            item(ui, "Properties…", "Alt+Enter", Action::Properties);
-            item(ui, "Calculate occupied space", "Ctrl+L", Action::CalcSpace);
-            ui.separator();
-            item(ui, "Quit", "Alt+F4", Action::Quit);
-        });
-        ui.menu_button("Mark", |ui| {
-            item(ui, "Select group…", "Num +", Action::SelectGroup);
-            item(ui, "Unselect group…", "Num -", Action::UnselectGroup);
-            item(ui, "Select all", "Ctrl+A", Action::SelectAll);
-            item(ui, "Unselect all", "Ctrl+Num -", Action::UnselectAll);
-            item(ui, "Invert selection", "Num *", Action::InvertSel);
-            item(ui, "Restore selection", "Num /", Action::RestoreSel);
-            item(ui, "Select same extension", "Alt+Num +", Action::SelectSameExt);
-            ui.separator();
-            item(ui, "Compare directories", "Shift+F2", Action::CompareDirs);
-            ui.separator();
-            item(ui, "Copy names to clipboard", "", Action::CopyNames);
-            item(ui, "Copy names with path to clipboard", "", Action::CopyFullNames);
-        });
-        ui.menu_button("Commands", |ui| {
-            item(ui, "Find files…", "Alt+F7", Action::Find);
-            item(ui, "Directory hotlist", "Ctrl+D", Action::Hotlist);
-            item(ui, "Directory history", "Alt+Down", Action::HistList);
-            item(ui, "Go to directory…", "", Action::GoToPath);
-            ui.separator();
-            item(ui, "Swap panels", "Ctrl+U", Action::Swap);
-            item(ui, "Target = source", "", Action::TargetEqualsSource);
-            item(ui, "Branch view (all files)", "Ctrl+B", Action::BranchView);
-            ui.separator();
-            item(ui, "Open terminal here", "", Action::Terminal);
-            item(ui, "Command line history", "Alt+F8", Action::CmdHistory);
-        });
-        ui.menu_button("Show", |ui| {
-            sel(ui, "Brief", "Ctrl+F1", view == ViewMode::Brief, Action::ViewBrief);
-            sel(ui, "Full", "Ctrl+F2", view == ViewMode::Full, Action::ViewFull);
-            sel(ui, "Quick view panel", "Ctrl+Q", qv, Action::QuickView);
-            ui.separator();
-            let arrow = |m: SortMode| {
-                if sort == m {
-                    if desc {
-                        " ↓"
-                    } else {
-                        " ↑"
+        let mut act = None;
+        for menu in self.menu_model() {
+            ui.menu_button(menu.title, |ui| {
+                for it in &menu.items {
+                    match it {
+                        MenuItem::Separator => {
+                            ui.separator();
+                        }
+                        MenuItem::Item {
+                            label,
+                            shortcut,
+                            action,
+                            checked,
+                        } => {
+                            let button = egui::Button::new(label.as_str())
+                                .shortcut_text(*shortcut)
+                                .selected(checked.unwrap_or(false));
+                            if ui.add(button).clicked() {
+                                act = Some(*action);
+                                ui.close();
+                            }
+                        }
                     }
-                } else {
-                    ""
                 }
-            };
-            sel(
-                ui,
-                &format!("Sort by name{}", arrow(SortMode::Name)),
-                "Ctrl+F3",
-                sort == SortMode::Name,
-                Action::SortName,
-            );
-            sel(
-                ui,
-                &format!("Sort by extension{}", arrow(SortMode::Ext)),
-                "Ctrl+F4",
-                sort == SortMode::Ext,
-                Action::SortExt,
-            );
-            sel(
-                ui,
-                &format!("Sort by date{}", arrow(SortMode::Date)),
-                "Ctrl+F5",
-                sort == SortMode::Date,
-                Action::SortDate,
-            );
-            sel(
-                ui,
-                &format!("Sort by size{}", arrow(SortMode::Size)),
-                "Ctrl+F6",
-                sort == SortMode::Size,
-                Action::SortSize,
-            );
-            sel(ui, "Unsorted", "Ctrl+F7", sort == SortMode::Unsorted, Action::Unsorted);
-            ui.separator();
-            sel(ui, "All files", "Ctrl+F10", show == ShowFilter::All, Action::ShowAll);
-            sel(
-                ui,
-                "Programs",
-                "Ctrl+F11",
-                show == ShowFilter::Programs,
-                Action::ShowPrograms,
-            );
-            sel(
-                ui,
-                "Custom mask…",
-                "Ctrl+F12",
-                matches!(show, ShowFilter::Custom(_)),
-                Action::ShowCustom,
-            );
-            sel(ui, "Hidden files", "Ctrl+H", hidden, Action::ToggleHidden);
-            ui.separator();
-            sel(ui, "Reread", "Ctrl+R", false, Action::Reread);
-        });
-        ui.menu_button("Tabs", |ui| {
-            item(ui, "New tab", "Ctrl+T", Action::NewTab);
-            item(ui, "Close tab", "Ctrl+W", Action::CloseTab);
-            item(ui, "Close all other tabs", "Ctrl+Shift+W", Action::CloseOtherTabs);
-            item(ui, "Next tab", "Ctrl+Tab", Action::NextTab);
-            item(ui, "Previous tab", "Ctrl+Shift+Tab", Action::PrevTab);
-            item(ui, "Open folder in new tab", "Ctrl+Up", Action::OpenInNewTab);
-        });
-        ui.menu_button("Configuration", |ui| {
-            item(ui, "Options…", "", Action::Options);
-            sel(ui, "Dark mode", "", dark, Action::ToggleDark);
-            item(ui, "Bigger font", "", Action::FontBigger);
-            item(ui, "Smaller font", "", Action::FontSmaller);
-        });
-        ui.menu_button("Help", |ui| {
-            item(ui, "Keyboard shortcuts", "F1", Action::Help);
-            if ui.button("About").clicked() {
-                self.info(
-                    "About Dual Commander",
-                    format!(
-                        "Dual Commander {}\n\nA fast dual-pane file manager with Total Commander keyboard shortcuts.\nWritten in Rust with egui.",
-                        env!("CARGO_PKG_VERSION")
-                    ),
-                );
-                ui.close();
-            }
-        });
-        if let Some(a) = act.get() {
+            });
+        }
+        if let Some(a) = act {
             let ctx = ui.ctx().clone();
             self.action(&ctx, a);
+        }
+    }
+
+    /// Runs where the in-window menu bar would be drawn.
+    #[cfg(target_os = "macos")]
+    fn native_menu_clicks(&mut self, ctx: &egui::Context) {
+        let clicked = self.native_menu.as_mut().map(|m| m.clicked()).unwrap_or_default();
+        for a in clicked {
+            self.menu_clicked(ctx, a);
+        }
+    }
+
+    /// Runs at the end of the frame, after dialogs have opened or closed.
+    #[cfg(target_os = "macos")]
+    fn native_menu_sync(&mut self) {
+        if self.native_menu.is_some() {
+            let (menus, enabled) = (self.menu_model(), self.panel_mode());
+            if let Some(m) = self.native_menu.as_mut() {
+                m.sync(menus, enabled);
+            }
         }
     }
 
