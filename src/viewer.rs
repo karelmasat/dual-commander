@@ -190,6 +190,8 @@ pub struct Viewer {
     find_hex: bool,
     find_focus: bool,
     last_match: Option<(usize, usize)>,
+    sel_anchor: Option<usize>,
+    sel_head: Option<usize>,
     status: String,
     image: Option<ImageState>,
     wheel_acc: f32,
@@ -223,6 +225,8 @@ impl Viewer {
             find_hex: false,
             find_focus: false,
             last_match: None,
+            sel_anchor: None,
+            sel_head: None,
             status: String::new(),
             image: None,
             wheel_acc: 0.0,
@@ -243,6 +247,7 @@ impl Viewer {
         self.sub = 0;
         self.hscroll = 0;
         self.last_match = None;
+        self.clear_selection();
         self.utf8 = None;
         self.error = None;
         self.image = None;
@@ -340,6 +345,7 @@ impl Viewer {
             self.sub = 0;
         }
         self.last_match = None;
+        self.clear_selection();
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -349,6 +355,7 @@ impl Viewer {
         let old = self.mode;
         self.mode = mode;
         self.sub = 0;
+        self.clear_selection();
         match mode {
             Mode::Image => {
                 if self.image.is_none() {
@@ -747,12 +754,126 @@ impl Viewer {
         }
     }
 
+    fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_head = None;
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let (a, b) = (self.sel_anchor?, self.sel_head?);
+        if a == b {
+            None
+        } else {
+            Some((a.min(b), a.max(b)))
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.selected_text() else {
+            return;
+        };
+        ctx.copy_text(text);
+        let Some((a, b)) = self.selection_range() else {
+            return;
+        };
+        self.status = format!("Copied {} byte(s)", b - a);
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        if self.mode != Mode::Text {
+            return None;
+        }
+        let (a, b) = self.selection_range()?;
+        let t = self.text();
+        if a >= t.len() || b > t.len() {
+            return None;
+        }
+        Some(self.decode(&t[a..b]))
+    }
+
+    fn line_col_to_byte_offset(&self, line: &str, col: usize) -> usize {
+        let mut vis = 0usize;
+        for (byte_idx, ch) in line.char_indices() {
+            if col <= vis {
+                return byte_idx;
+            }
+            if ch == '\t' {
+                let w = 8 - vis % 8;
+                if col < vis + w {
+                    return byte_idx;
+                }
+                vis += w;
+            } else {
+                vis += 1;
+            }
+        }
+        line.len()
+    }
+
+    fn line_visual_col(&self, line: &[u8]) -> usize {
+        expand_tabs(&self.decode(line)).len()
+    }
+
+    fn text_offset_from_pos(&self, p: Pos2, r: Rect, cw: f32, rh: f32) -> Option<usize> {
+        if self.mode != Mode::Text || !r.contains(p) {
+            return None;
+        }
+        let row_target = ((p.y - r.min.y) / rh.max(1.0)).floor().max(0.0) as usize;
+        let col_target = ((p.x - r.min.x) / cw.max(1.0)).floor().max(0.0) as usize;
+        let t = self.text();
+        let len = t.len();
+        let mut s = self.top.min(len);
+        let mut sub = self.sub;
+        let mut row = 0usize;
+        let cols = self.cols.max(1);
+        while row < self.rows {
+            let (end, next) = line_end(t, s);
+            let chars = self.line_chars(s, end);
+            let segments: Vec<(usize, usize)> = if self.wrap {
+                let n = chars.len().div_ceil(cols).max(1);
+                (sub..n)
+                    .map(|k| (k * cols, ((k + 1) * cols).min(chars.len())))
+                    .collect()
+            } else {
+                let a = self.hscroll.min(chars.len());
+                vec![(a, (self.hscroll + cols).min(chars.len()))]
+            };
+            for (a, b) in segments {
+                if row == row_target {
+                    let logical_col = (a + col_target).min(b);
+                    let line = self.decode(&t[s..end]);
+                    let visual_byte = self.line_col_to_byte_offset(&line, logical_col);
+                    let line_byte = if self.enc.single_byte() {
+                        line[..visual_byte].chars().count()
+                    } else {
+                        visual_byte
+                    };
+                    return Some((s + line_byte).min(end));
+                }
+                row += 1;
+                if row >= self.rows {
+                    break;
+                }
+            }
+            sub = 0;
+            if next >= len || next == s {
+                break;
+            }
+            s = next;
+        }
+        Some(len)
+    }
+
     // ------------------------------------------------------------ keyboard
 
     /// Handle viewer keys (sets `open = false` on Esc).
     fn handle_keys(&mut self, ui: &Ui) {
         let events = ui.input(|i| i.events.clone());
         for ev in events {
+            if matches!(ev, egui::Event::Copy) {
+                self.copy_selection(ui.ctx());
+                continue;
+            }
             let egui::Event::Key {
                 key,
                 pressed: true,
@@ -827,6 +948,7 @@ impl Viewer {
                     let m = self.mode;
                     self.load(Some(m));
                 }
+                Key::C if ctrl => self.copy_selection(ui.ctx()),
                 Key::Plus | Key::Equals => self.zoom(1),
                 Key::Minus => self.zoom(-1),
                 _ => {}
@@ -1060,6 +1182,36 @@ impl Viewer {
         );
         self.rows = ((text_rect.height() / rh).floor() as usize).max(1);
         self.cols = ((text_rect.width() / cw.max(1.0)).floor() as usize).max(8);
+        if interactive && self.mode == Mode::Text {
+            if resp.clicked() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if let Some(off) = self.text_offset_from_pos(p, text_rect, cw, rh) {
+                        self.sel_anchor = Some(off);
+                        self.sel_head = Some(off);
+                    }
+                } else {
+                    self.clear_selection();
+                }
+            }
+            if resp.drag_started() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if let Some(off) = self.text_offset_from_pos(p, text_rect, cw, rh) {
+                        self.sel_anchor = Some(off);
+                        self.sel_head = Some(off);
+                    }
+                }
+            }
+            if resp.dragged() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if let Some(off) = self.text_offset_from_pos(p, text_rect, cw, rh) {
+                        if self.sel_anchor.is_none() {
+                            self.sel_anchor = Some(off);
+                        }
+                        self.sel_head = Some(off);
+                    }
+                }
+            }
+        }
         let new_bpr = match self.mode {
             Mode::Hex => {
                 let avail = self.cols;
@@ -1151,6 +1303,14 @@ impl Viewer {
                 let b = expand_tabs(&self.decode(&t[s..me.min(end).max(s)])).len().max(a + 1);
                 Some((a, b))
             });
+            let scols = self.selection_range().and_then(|(ss, se)| {
+                if se <= s || ss >= end {
+                    return None;
+                }
+                let a = self.line_visual_col(&t[s..ss.max(s).min(end)]);
+                let b = self.line_visual_col(&t[s..se.min(end).max(s)]).max(a + 1);
+                Some((a, b))
+            });
             let segments: Vec<(usize, usize)> = if self.wrap {
                 let n = chars.len().div_ceil(cols).max(1);
                 (sub..n)
@@ -1165,6 +1325,18 @@ impl Viewer {
                     break;
                 }
                 let y = r.min.y + row as f32 * rh;
+                if let Some((sa, sb)) = scols {
+                    let x0 = sa.max(a);
+                    let x1 = sb.min(if self.wrap { b } else { self.hscroll + cols });
+                    if x1 > x0 {
+                        let rx = r.min.x + (x0 - a) as f32 * cw;
+                        painter.rect_filled(
+                            Rect::from_min_size(Pos2::new(rx, y), Vec2::new((x1 - x0) as f32 * cw, rh)),
+                            0.0,
+                            colors.cursor_bg.gamma_multiply(0.75),
+                        );
+                    }
+                }
                 if let Some((ma, mb)) = mcols {
                     let x0 = ma.max(a);
                     let x1 = mb.min(if self.wrap { b } else { self.hscroll + cols });
@@ -1743,6 +1915,46 @@ mod tests {
         assert_eq!(v.path, paths[2], "no wrap-around past the last file");
         v.sibling(-2);
         assert_eq!(v.path, paths[0]);
+    }
+
+    #[test]
+    fn selected_text_returns_decoded_slice() {
+        let (_d, mut v) = viewer_for(b"hello world\n", "a.txt");
+        v.sel_anchor = Some(6);
+        v.sel_head = Some(11);
+        assert_eq!(v.selection_range(), Some((6, 11)));
+        assert_eq!(v.selected_text().as_deref(), Some("world"));
+        v.sel_head = Some(6);
+        assert_eq!(v.selected_text(), None, "empty selection is ignored");
+    }
+
+    #[test]
+    fn selected_text_uses_active_encoding() {
+        let bytes = encoding_rs::WINDOWS_1250.encode("Příliš žluťoučký kůň").0.into_owned();
+        let (_d, mut v) = viewer_for(&bytes, "cz.txt");
+        v.set_encoding(Enc::Win1250);
+        v.sel_anchor = Some(7);
+        v.sel_head = Some(16);
+        assert_eq!(v.selected_text().as_deref(), Some("žluťoučký"));
+    }
+
+    #[test]
+    fn pointer_position_maps_to_text_offset() {
+        let (_d, mut v) = viewer_for(b"abcd\nefgh\n", "p.txt");
+        v.wrap = false;
+        v.rows = 10;
+        v.cols = 80;
+        let r = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(800.0, 200.0));
+        assert_eq!(
+            v.text_offset_from_pos(Pos2::new(2.2, 0.1), r, 1.0, 1.0),
+            Some(2),
+            "first row uses horizontal position"
+        );
+        assert_eq!(
+            v.text_offset_from_pos(Pos2::new(1.0, 1.1), r, 1.0, 1.0),
+            Some(6),
+            "second row maps after newline"
+        );
     }
 
     #[test]
