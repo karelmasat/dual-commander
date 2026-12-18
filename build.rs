@@ -8,15 +8,15 @@
 //! it in `OUT_DIR`, pointing at the runtime library. The binary then needs the
 //! same `libxkbcommon.so.0` at run time as it would after a normal link.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
-        return;
-    }
     #[cfg(unix)]
-    link_runtime_libs(&["xkbcommon", "xkbcommon-x11"]);
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        link_runtime_libs(&["xkbcommon", "xkbcommon-x11"]);
+    }
 }
 
 #[cfg(unix)]
