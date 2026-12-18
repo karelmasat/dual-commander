@@ -5,9 +5,9 @@ Rust, modelled on **Total Commander**: two file panels, a drive bar above each
 panel, a command line, a function-key bar, a fast built-in file viewer (Lister)
 and, above all, the **Total Commander keyboard shortcuts**.
 
-The GUI uses [egui](https://github.com/emilk/egui) / eframe with the OpenGL
-(glow) backend, so the result is a single native executable with no runtime
-dependencies.
+The GUI uses [GPUI](https://gpui.rs), the GPU-accelerated UI framework of the
+Zed editor: Metal on macOS, DirectX 11 on Windows, and Vulkan (with an OpenGL ES
+fallback) on Linux. The result is a single native executable.
 
 ## Features
 
@@ -47,7 +47,9 @@ dependencies.
   changes the panel directory; Enter runs a command, Shift+Enter runs it in a
   terminal window that stays open.
 * Light (classic TC) and dark theme, adjustable font size, persistent state
-  (panel paths, tabs, sorting, hotlist, history, window size).
+  (panel paths, tabs, sorting, hotlist, history, window size) in `state.json` in
+  `~/.local/share/dual-commander` (Linux), `~/Library/Application Support/Dual-Commander`
+  (macOS) or `%APPDATA%\Dual Commander\data` (Windows).
 
 ## Download
 
@@ -69,9 +71,9 @@ Builds of every commit to `master` are attached to its run on the *Actions* tab
 
 ## Building
 
-You need a Rust toolchain, 1.95 or newer (egui 0.37 requires it): <https://rustup.rs>.
-Distribution packages are often older; install with rustup if `rustc --version`
-is below 1.95.
+You need a recent stable Rust toolchain: GPUI follows the latest stable release.
+Install it with rustup (<https://rustup.rs>) and keep it current with
+`rustup update stable`; distribution packages are usually too old.
 
 ```sh
 cargo build --release
@@ -82,8 +84,8 @@ target\release\dual-commander.exe          # Windows
 Optional start directories: `dual-commander [LEFT_DIR] [RIGHT_DIR]`.
 
 Run the test suite with `cargo test`. It includes headless end-to-end tests of
-the keyboard shortcuts (`src/app/tests.rs`) and integration tests for listing,
-file operations, search and multi-rename (`tests/`).
+the keyboard shortcuts (`src/app/tests.rs`, on GPUI's test platform) and
+integration tests for listing, file operations, search and multi-rename (`tests/`).
 
 ### CI and releases
 
@@ -93,10 +95,16 @@ GitHub Actions (`.github/workflows/ci.yml`):
   are errors) and `cargo test` on Linux, Windows and macOS.
 * **Every push to `master`**: the same checks, then the three packages are built
   (`.github/scripts/package.sh`) and attached to the run as artifacts.
-* **Release**: when a push to `master` contains a `version` in `Cargo.toml` that has
-  no release yet, the workflow creates the tag `v<version>` and a GitHub release
-  with the three packages. The release notes list the commit messages since the
-  previous release.
+* **Release** of a final version (such as `0.2.0`): when a push to `master` contains
+  a `version` in `Cargo.toml` that has no release yet, the workflow creates the tag
+  `v<version>` and a GitHub release with the three packages. The release notes list
+  the commit messages since the previous release. Later pushes leave it unchanged.
+* **Pre-release** (a version with a suffix, such as `0.2.0-beta`, `0.2.0-alpha.2` or
+  `0.2.0-rc1`): *every* push to `master` creates or updates the pre-release
+  `v<version>`. Its tag moves to the new commit, and the notes and the three packages
+  are replaced (the file names stay the same, so download links keep working). The
+  *Releases* page therefore always has the build of the newest commit. If an older
+  run finishes after a newer one, it does not overwrite the newer build.
 
 To publish a new version:
 
@@ -105,21 +113,29 @@ To publish a new version:
 2. Merge the pull request into `master`. The release `v0.2.0` appears on the
    *Releases* page once the builds finish.
 
-A version with a suffix, such as `0.2.0-beta.1`, is published as a *pre-release*.
-Its notes list the commits since the previous tag, while a stable version's
-notes go back to the previous stable release.
+A pre-release's notes list the commits since the previous tag (and say which commit
+it was built from), while a stable version's notes go back to the previous stable
+release. To finish a pre-release, change the version to the final one (`0.2.0-beta` →
+`0.2.0`); the pre-release stays on the *Releases* page as it was last updated.
 
 To build a package locally, run `.github/scripts/package.sh linux` (or `macos` on a
 Mac, or `windows` in Git Bash). The result goes to `dist/`.
 
 Platform notes:
 
-* **Linux**: works on X11 and Wayland. No `-dev` packages are needed to build;
-  at runtime the usual desktop libraries (libGL/EGL, libxkbcommon, libX11 or
-  libwayland) are loaded dynamically.
+* **Linux**: works on X11 and Wayland. Where the desktop does not draw window
+  title bars (GNOME on Wayland), the menu bar doubles as the title bar: drag its
+  empty part to move the window, double-click it to maximize, right-click it for
+  the window menu; the window buttons follow the desktop's button layout, and the
+  window edges resize it. Building needs a C compiler but no `-dev`
+  packages: fontconfig is loaded at run time, and `build.rs` lets the linker use
+  the runtime `libxkbcommon.so.0` when `libxkbcommon-dev` is not installed. At run
+  time the app needs the usual desktop libraries (libxkbcommon, fontconfig,
+  libX11/xcb or libwayland) and a Vulkan or OpenGL ES driver (Mesa has both).
 * **Windows**: builds with the MSVC toolchain out of the box. Release builds
   are GUI-subsystem executables (no console window).
-* **macOS**: `cargo build --release`; Cmd works like Ctrl for all shortcuts.
+* **macOS**: `cargo build --release` (GPUI's Metal shaders are compiled when the
+  app starts, so no Metal toolchain is needed); Cmd works like Ctrl for all shortcuts.
   Use the Fn key (or enable "Use F1, F2, etc. keys as standard function keys")
   for F-keys. The menu is in the macOS menu bar at the top of the screen, with
   About and Quit in the application menu. Its items show no shortcut keys:
@@ -156,7 +172,7 @@ Press **F1** in the application for the complete list. The most important ones:
 | Ctrl+U | Swap panels |
 | Insert, Space | Select (Space on a directory also computes its size) |
 | Shift+arrows / PgUp / PgDn / Home / End | Select while moving |
-| Num+ / Num- / Num* / Num/ | Select group / unselect group / invert / restore |
+| Num+ / Num- / Num* / Num/ | Select group / unselect group / invert / restore (numeric keypad) |
 | Ctrl+A, Ctrl+Num+ / Ctrl+Num- | Select all / unselect all |
 | Alt+Num+ / Alt+Num- | Select / unselect same extension |
 | Alt+letters | Quick search |
@@ -183,10 +199,11 @@ size or zoom, `Esc` close.
 
 ### Differences from Total Commander
 
-* Numpad `-` and `/` cannot be told apart from the main keyboard keys by the
-  GUI toolkit; `-` (with an empty command line) unselects a group, `/` restores
-  the selection only on Windows (on Unix it starts an absolute path in the
-  command line). Restore selection is also in the *Mark* menu.
+* The numeric keypad works as in TC: Num+, Num-, Num* and Num/ select, unselect,
+  invert and restore the selection, while `+`, `-`, `*` and `/` on the main
+  keyboard type into the command line. On Linux GPUI reports keypad keys
+  directly; on Windows and macOS it reports them like the main keyboard keys, so
+  the app asks the operating system whether the keypad key is the one held down.
 * Archives: zip only; adding files into an existing archive with F5 is not
   supported (use Alt+F5).
 * FTP, plugins, the separate directory tree and the button bar are not
@@ -196,19 +213,23 @@ size or zoom, `Esc` close.
 
 | File | Purpose |
 | --- | --- |
-| `src/main.rs` | Entry point, command-line flags, window options |
+| `src/main.rs` | Entry point, command-line flags |
 | `src/app.rs` | Application state, TC key map, all actions |
-| `src/app_ui.rs` | Drawing: menu, drive bars, panels, command line, progress |
+| `src/app_ui.rs` | Startup and the main window (GPUI view): menu, drive bars, painted file lists, command line, progress, mouse |
+| `src/keys.rs` | GPUI keystrokes → the TC key map's keys (numpad detection) |
+| `src/text_field.rs`, `src/widgets.rs` | Text field editing; painting helpers and small widgets |
 | `src/menu.rs`, `src/native_menu.rs` | Main menu contents; the macOS menu bar |
 | `src/panel.rs` | Panel / tab state: cursor, selection, history, filters |
 | `src/listing.rs` | Directory, zip-archive and list sources, sorting |
 | `src/ops.rs` | Background copy / move / delete / pack / unpack |
-| `src/viewer.rs` | Lister: memory-mapped text / binary / hex / image viewer |
-| `src/dialogs.rs` | Modal dialogs and the F1 help |
+| `src/viewer.rs`, `src/lister.rs` | Lister: memory-mapped text / binary / hex / image viewer; its window |
+| `src/dialogs.rs`, `src/dialogs_ui.rs` | Modal dialogs (state and keys; views) and the F1 help |
 | `src/search.rs` | Find files |
 | `src/multirename.rs` | Multi-Rename tool |
 | `src/drives.rs` | Drive / mount point list |
-| `src/config.rs`, `src/theme.rs`, `src/util.rs` | Settings, colours, helpers |
+| `src/notify.rs` | Wake-ups from background threads to the UI |
+| `src/config.rs`, `src/theme.rs`, `src/util.rs` | Settings and saved state, colours, helpers |
+| `build.rs` | Linux: link against the runtime libxkbcommon when no `-dev` package is installed |
 | `src/icon.rs`, `examples/make_icon.rs` | Generated application icon; PNG / macOS iconset export for packaging |
 | `.github/workflows/ci.yml`, `.github/scripts/` | CI, packaging and releases |
 

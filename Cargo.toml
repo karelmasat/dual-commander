@@ -1,8 +1,8 @@
 [package]
 name = "dual-commander"
-version = "0.1.0"
+version = "0.2.0-beta"
 edition = "2021"
-rust-version = "1.95"   # egui 0.37 and sysinfo 0.40 need 1.95
+rust-version = "1.95"   # sysinfo 0.40 needs 1.95; GPUI tracks the latest stable Rust
 description = "Fast, cross-platform, dual-pane file manager in the spirit of Total Commander"
 license = "MIT"
 default-run = "dual-commander"
@@ -12,22 +12,17 @@ name = "dual-commander"
 path = "src/main.rs"
 
 [dependencies]
-# GUI: egui + eframe with the OpenGL (glow) backend. glow is lighter than wgpu
-# and works on older GPUs / VMs / remote desktops.
-eframe = { version = "0.37", default-features = false, features = [
-    "glow",
-    "default_fonts",
-    "system_fonts",
-    "x11",
-    "wayland",
-    "persistence",
-    "clipboard",
-    "links",
-] }
-# Depending on winit directly (with default features) turns on client-side
-# window decorations on Wayland, which eframe only enables in its default set.
-winit = "0.30.13"
+# GUI: GPUI (Zed's GPU-accelerated UI framework). Rendering: Metal on macOS,
+# DirectX 11 on Windows, wgpu (Vulkan, with an OpenGL ES fallback) on Linux.
+gpui = "0.3.0"
+# Picks the platform backend; Linux needs the Wayland and X11 features.
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
+# Wake-ups from background threads to the UI.
+futures = "0.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Reads the state saved by versions built on eframe (app.ron), once.
+ron = "0.12"
 
 # Mounted drives / volumes and their free space.
 sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
@@ -46,12 +41,21 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 trash = "5"
 open = "5"
 
-# macOS: the main menu goes into the system menu bar at the top of the screen.
+# Linux: GPUI's font lookup uses fontconfig; load it at run time, so building
+# needs no fontconfig development package (every desktop has libfontconfig.so.1).
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))'.dependencies]
+yeslogic-fontconfig-sys = { version = "6", features = ["dlopen"] }
+
+# macOS: compile GPUI's Metal shaders when the app starts (a few milliseconds) instead of
+# in GPUI's build script, which would need Xcode's Metal toolchain (`xcrun metal`).
 [target.'cfg(target_os = "macos")'.dependencies]
-muda = { version = "0.22", default-features = false }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Headless test platform (TestAppContext): the keyboard and UI tests drive the real
+# app through GPUI's own event dispatch.
+gpui = { version = "0.3.0", features = ["test-support"] }
 
 [profile.release]
 opt-level = 3
@@ -59,6 +63,6 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Keep debug builds usable: optimise dependencies (egui, image decoders, regex).
+# Keep debug builds usable: optimise dependencies (GPUI, image decoders, regex).
 [profile.dev.package."*"]
 opt-level = 2

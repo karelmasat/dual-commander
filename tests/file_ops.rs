@@ -4,8 +4,8 @@
 mod common;
 
 use common::*;
+use dual_commander::notify::Notifier;
 use dual_commander::ops::{self, Answer, OpKind, OpRequest, Question};
-use eframe::egui;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +17,7 @@ struct Outcome {
 
 /// Run an operation to completion, answering every question with `answer`.
 fn run(req: OpRequest, mut answer: impl FnMut(&Question) -> Answer) -> Outcome {
-    let h = ops::start(1, req, 0, egui::Context::default());
+    let h = ops::start(1, req, 0, Notifier::noop());
     let mut questions = Vec::new();
     let start = std::time::Instant::now();
     loop {

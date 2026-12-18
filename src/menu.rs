@@ -1,6 +1,6 @@
 //! The main menu, described once as data (`App::menu_model`).
 //!
-//! On Linux and Windows it is drawn as an egui menu bar inside the window
+//! On Linux and Windows it is drawn as a menu bar inside the window
 //! (`App::menu_bar`). On macOS it goes into the system menu bar at the top of the
 //! screen (`native_menu.rs`), laid out by `macos_menus`.
 
@@ -186,10 +186,10 @@ impl App {
     /// A click on a main menu item. The menu only acts while the panels take
     /// commands: a native menu (macOS) stays clickable while a dialog is open, and
     /// opening another dialog would throw that one away.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn menu_clicked(&mut self, ctx: &eframe::egui::Context, a: Action) {
+    pub(crate) fn menu_clicked(&mut self, cx: &mut gpui::App, a: Action) {
         if self.panel_mode() {
-            self.action(ctx, a);
+            self.popup = None;
+            self.action(cx, a);
         }
     }
 }

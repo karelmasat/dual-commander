@@ -2,10 +2,15 @@
 #
 # Pull request to master:  format check + clippy + tests on Linux, Windows and macOS.
 # Push to master:          the same checks, then the Linux / Windows / macOS packages
-#                          (downloadable from the run's "Artifacts" section).
-#                          If the version in Cargo.toml has no release yet, a GitHub
-#                          release "v<version>" is created with the commit messages
-#                          since the previous release and the three packages attached.
+#                          (downloadable from the run's "Artifacts" section), and:
+#                          * final version (1.2.0): if it has no release yet, a GitHub
+#                            release "v<version>" is created with the commit messages
+#                            since the previous release and the three packages attached;
+#                          * pre-release version (anything with a suffix: 1.2.0-beta,
+#                            1.2.0-alpha.2, 1.2.0-rc1): every push creates or updates the
+#                            pre-release "v<version>": the tag moves to the new commit and
+#                            the notes and packages are replaced, so the release always
+#                            has the newest build.
 #
 # So releasing = changing `version` in Cargo.toml and merging that to master.
 # Packaging lives in .github/scripts/package.sh, release notes in release-notes.sh.
@@ -56,6 +61,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
@@ -82,25 +90,35 @@ jobs:
             echo "::error file=Cargo.toml::Cannot read the package version"
             exit 1
           fi
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+          prerelease=false
+          if [[ "$version" == *-* ]]; then prerelease=true; fi
+          on_master=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/master ]; then
+            on_master=true
+          fi
+          if [ "$prerelease" = true ] && [ "$on_master" = true ]; then
+            # Pre-release: every push to master creates or updates its release.
+            release=true
+            label="$version"
+          elif git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
             release=false
             label="$version-dev.${GITHUB_SHA::7}"
-          elif [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/master ]; then
+          elif [ "$on_master" = true ]; then
             release=true
             label="$version"
           else
             release=false
             label="$version-dev.${GITHUB_SHA::7}"
           fi
-          prerelease=false
-          if [[ "$version" == *-* ]]; then prerelease=true; fi
           {
             echo "version=$version"
             echo "label=$label"
             echo "release=$release"
             echo "prerelease=$prerelease"
           } >>"$GITHUB_OUTPUT"
-          if [ "$release" = true ]; then
+          if [ "$release" = true ] && [ "$prerelease" = true ]; then
+            echo "### Pre-release $version: release v$version will be created or updated with this build" >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$release" = true ]; then
             echo "### New version $version: release v$version will be created" >>"$GITHUB_STEP_SUMMARY"
           else
             echo "### Build $label (v$version is already released; no new release)" >>"$GITHUB_STEP_SUMMARY"
@@ -131,6 +149,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: package
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev
       - name: Build and package
         shell: bash
         run: bash .github/scripts/package.sh ${{ matrix.platform }} "${{ needs.version.outputs.label }}"
@@ -159,7 +180,7 @@ jobs:
           pattern: dual-commander-*
           path: dist
           merge-multiple: true
-      - name: Create the release
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
@@ -172,16 +193,58 @@ jobs:
             exit 1
           fi
           tag="v$VERSION"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "::notice::Release $tag already exists; nothing to do"
+          exists=false
+          if gh release view "$tag" >/dev/null 2>&1; then exists=true; fi
+
+          if [ "$PRERELEASE" != true ]; then
+            # Final version: published once, never changed afterwards.
+            if [ "$exists" = true ]; then
+              echo "::notice::Release $tag already exists; nothing to do"
+              exit 0
+            fi
+            bash .github/scripts/release-notes.sh "$VERSION" >notes.md
+            cat notes.md >>"$GITHUB_STEP_SUMMARY"
+            gh release create "$tag" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "Dual Commander $VERSION" \
+              --notes-file notes.md
             exit 0
           fi
-          bash .github/scripts/release-notes.sh "$VERSION" >notes.md
+
+          # Pre-release: create it, or bring it up to date with this commit.
+          git fetch --force --tags origin
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            current="$(git rev-parse "refs/tags/$tag^{commit}")"
+            if [ "$current" != "$GITHUB_SHA" ] && git merge-base --is-ancestor "$GITHUB_SHA" "$current"; then
+              # A newer commit was published while this run was building.
+              echo "::notice::$tag already has the newer build of ${current::7}; skipping ${GITHUB_SHA::7}"
+              exit 0
+            fi
+          fi
+          # Move the tag to this commit (also creates it the first time).
+          git tag --force "$tag" "$GITHUB_SHA"
+          git push --force origin "refs/tags/$tag"
+          {
+            echo "Pre-release build of commit ${GITHUB_SHA::7} ($(git show -s --format=%cs "$GITHUB_SHA")). Every push to \`master\` updates this release until version $VERSION is final."
+            echo
+            bash .github/scripts/release-notes.sh "$VERSION"
+          } >notes.md
           cat notes.md >>"$GITHUB_STEP_SUMMARY"
-          flags=()
-          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
-          gh release create "$tag" dist/* \
-            --target "$GITHUB_SHA" \
-            --title "Dual Commander $VERSION" \
-            --notes-file notes.md \
-            "${flags[@]}"
+          if [ "$exists" = true ]; then
+            gh release edit "$tag" \
+              --title "Dual Commander $VERSION" \
+              --notes-file notes.md \
+              --prerelease
+            # Replace the packages (same file names), then drop any the new build lacks.
+            gh release upload "$tag" dist/* --clobber
+            gh release view "$tag" --json assets --jq '.assets[].name' | while read -r asset; do
+              if [ ! -e "dist/$asset" ]; then
+                gh release delete-asset "$tag" "$asset" --yes
+              fi
+            done
+          else
+            gh release create "$tag" dist/* \
+              --title "Dual Commander $VERSION" \
+              --notes-file notes.md \
+              --prerelease
+          fi

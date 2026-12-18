@@ -2,6 +2,7 @@
 //! Refreshed periodically on a background thread so a slow network mount can
 //! never block the UI.
 
+use crate::notify::Notifier;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,7 +33,7 @@ pub struct Drive {
 pub type SharedDrives = Arc<Mutex<Vec<Drive>>>;
 
 /// Start the background refresher and return the shared list.
-pub fn start_monitor(ctx: eframe::egui::Context) -> SharedDrives {
+pub fn start_monitor(notifier: Notifier) -> SharedDrives {
     let shared: SharedDrives = Arc::new(Mutex::new(list_drives()));
     let s = shared.clone();
     std::thread::Builder::new()
@@ -50,7 +51,7 @@ pub fn start_monitor(ctx: eframe::egui::Context) -> SharedDrives {
                 changed
             };
             if changed {
-                ctx.request_repaint();
+                notifier.notify();
             }
         })
         .ok();

@@ -1,22 +1,30 @@
 //! Application state, keyboard handling (Total Commander key map) and actions.
 
-use crate::config::{Persisted, Settings, SortMode, ViewMode, STORAGE_KEY};
+use crate::config::{Persisted, Settings, SortMode, ViewMode, WindowGeom};
 use crate::dialogs::{
     self, Chooser, ChooserItem, ChooserKind, ChooserValue, ConfirmAction, Dialog, DlgOut, FindDialog, InputDialog,
-    InputKind,
+    InputKind, MrtDialog, OptionsDialog,
 };
 use crate::drives::{self, SharedDrives};
+pub use crate::keys::{Key, KeyPress, Modifiers};
 use crate::listing::{Entry, Location};
 use crate::multirename::MultiRename;
+use crate::notify::Notifier;
 use crate::ops::{self, OpHandle, OpKind, OpRequest};
 use crate::panel::{Panel, ShowFilter, Tab};
+use crate::text_field::{FieldKey, TextField};
 use crate::theme::{self, Colors};
 use crate::util;
 use crate::viewer::Viewer;
-use eframe::egui::{self, Event, Key, Modifiers, Rect};
+use crate::widgets::PopupItem;
+use gpui::{Bounds, ClipboardItem, FocusHandle, Pixels, Point};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -125,9 +133,8 @@ pub struct QuickSearch {
 pub struct InlineRename {
     pub side: usize,
     pub index: usize,
-    pub text: String,
+    pub field: TextField,
     pub orig: String,
-    pub started: bool,
 }
 
 pub struct DragFiles {
@@ -149,6 +156,64 @@ pub struct SizeJob {
     pub files_count: u64,
 }
 
+/// Screen geometry recorded while painting, for mouse hit tests and the IME.
+#[derive(Default)]
+pub struct Geometry {
+    /// Text fields by id (see `FIELD_*` and the dialogs' field indices).
+    pub fields: HashMap<usize, Bounds<Pixels>>,
+    /// Caret of the text field that receives typed text.
+    pub caret: Option<Bounds<Pixels>>,
+    /// Both panels together (for the splitter).
+    pub panels: Bounds<Pixels>,
+    /// Column header cells of each panel: (sort mode, bounds).
+    pub colheads: [Vec<(SortMode, Bounds<Pixels>)>; 2],
+    /// Scrollbar tracks of the file lists.
+    pub scrollbars: [Option<Bounds<Pixels>>; 2],
+}
+
+/// Field id of the inline rename editor in [`Geometry::fields`].
+pub const FIELD_RENAME: usize = 1000;
+/// Field id of the command line.
+pub const FIELD_CMD: usize = 1001;
+
+/// What a popup menu (context menu, drive list, combo box) is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PopupKind {
+    /// The in-window main menu `n` (index into `App::menu_model`).
+    MainMenu(usize),
+    /// Right-click menu of a file list.
+    Context,
+    /// Drive combo box of a panel.
+    Drives(usize),
+    /// Case combo box of the Multi-Rename tool.
+    MrtCase,
+}
+
+pub struct Popup {
+    pub kind: PopupKind,
+    pub pos: Point<Pixels>,
+    pub items: Vec<PopupItem>,
+    /// What each item does (same order as `items`).
+    pub picks: Vec<PopupPick>,
+    /// Keyboard highlight.
+    pub hover: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PopupPick {
+    None,
+    Action(Action),
+    Drive(usize, PathBuf),
+    Case(crate::multirename::CaseMode),
+}
+
+/// A press on a file list row that may turn into a drag.
+pub struct Press {
+    pub side: usize,
+    pub row: usize,
+    pub pos: Point<Pixels>,
+}
+
 pub struct App {
     pub(crate) panels: [Panel; 2],
     pub(crate) active: usize,
@@ -166,8 +231,6 @@ pub struct App {
     pub(crate) quick_view: bool,
     pub(crate) qv: Option<Viewer>,
     pub(crate) drives: SharedDrives,
-    pub(crate) key_queue: Vec<Event>,
-    pub(crate) reinject: Vec<Event>,
     pub(crate) modifiers: Modifiers,
     pub(crate) clipboard: Option<FileClip>,
     pub(crate) quick: Option<QuickSearch>,
@@ -175,46 +238,59 @@ pub struct App {
     pub(crate) last_poll: f64,
     pub(crate) status: Option<(String, f64)>,
     pub(crate) drag: Option<DragFiles>,
-    pub(crate) list_rects: [Rect; 2],
+    /// Where the mouse is while files are dragged.
+    pub(crate) drag_pos: Option<Point<Pixels>>,
+    /// Mouse button held on a file list row (a drag starts when it moves).
+    pub(crate) press: Option<Press>,
+    /// Splitter between the panels is being dragged.
+    pub(crate) split_drag: bool,
+    /// A file list's scrollbar is being dragged (its side).
+    pub(crate) sb_drag: Option<usize>,
+    /// An action a mouse handler asked for (run with the app context after it).
+    pub(crate) pending_action: Option<Action>,
+    pub(crate) list_rects: [Bounds<Pixels>; 2],
     /// Last primary click on a panel row (side, row, time), for double-click detection.
     pub(crate) last_click: Option<(usize, usize, f64)>,
     /// Text shown in each panel's path header in the last frame (after eliding).
     pub(crate) header_text: [String; 2],
     /// Screen rectangle of the command-line field in the last frame.
-    pub(crate) cmd_rect: Rect,
+    pub(crate) cmd_rect: Bounds<Pixels>,
     pub(crate) rename: Option<InlineRename>,
     pub(crate) colors: Colors,
-    pub(crate) applied_style: Option<(bool, f32)>,
     pub(crate) size_jobs: Vec<SizeJob>,
     pub(crate) now: f64,
-    pub(crate) ctx: egui::Context,
-    /// macOS: the main menu in the system menu bar. `None` in the tests (and if it
-    /// could not be built), which then show the in-window menu as on other systems.
-    #[cfg(target_os = "macos")]
-    pub(crate) native_menu: Option<crate::native_menu::NativeMenu>,
+    pub(crate) started: Instant,
+    /// Wakes the UI from background threads.
+    pub(crate) notifier: Notifier,
+    /// Keyboard focus of the main window (all keys go through `App::on_key`).
+    pub(crate) focus: Option<FocusHandle>,
+    pub(crate) geo: Rc<RefCell<Geometry>>,
+    /// Open popup menu (in-window main menu, context menu, combo box).
+    pub(crate) popup: Option<Popup>,
+    /// Lister windows that are open.
+    pub(crate) listers: Vec<gpui::WindowHandle<crate::lister::ListerView>>,
+    /// Main window geometry (saved with the state).
+    pub(crate) window_geom: Option<WindowGeom>,
+    /// macOS: the main menu is in the system menu bar (not in the tests, which
+    /// show the in-window menu as on other systems).
+    pub(crate) native_menu: bool,
+    /// The menus last put into the native menu bar (to skip unchanged updates).
+    pub(crate) native_menu_shown: Option<Vec<crate::menu::Menu>>,
+    /// Save the state at exit and periodically (only the real application: the
+    /// tests must never write the user's state file).
+    pub(crate) save_on_exit: bool,
+    /// Last automatic save (seconds, see `clock`).
+    pub(crate) last_save: f64,
+    /// Client-side title bar: the mouse was pressed in its drag area.
+    pub(crate) title_moving: Rc<std::cell::Cell<bool>>,
+    /// `quit` was called (the app is exiting).
+    pub(crate) quit_requested: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let st: Persisted = cc
-            .storage
-            .and_then(|s| eframe::get_value(s, STORAGE_KEY))
-            .unwrap_or_default();
-        // Command line: dual-commander [left] [right]
-        let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-        let app = Self::with_state(cc.egui_ctx.clone(), st, &args);
-        #[cfg(target_os = "macos")]
-        let app = {
-            // If the native menu cannot be built, the in-window menu is shown instead.
-            let native_menu = crate::native_menu::NativeMenu::install(&cc.egui_ctx, app.menu_model()).ok();
-            Self { native_menu, ..app }
-        };
-        app
-    }
-
-    /// Build the application from persisted state (also used by the tests,
-    /// which drive it headlessly through `egui::Context::run_ui`).
-    pub fn with_state(ctx: egui::Context, mut st: Persisted, args: &[String]) -> Self {
+    /// Build the application from persisted state. `notifier` wakes the UI from
+    /// background threads (the tests pass a no-op one and poll instead).
+    pub fn with_state(mut st: Persisted, args: &[String], notifier: Notifier) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| util::home_dir());
         for (i, a) in args.iter().take(2).enumerate() {
             let p = util::resolve_path(&cwd, a);
@@ -229,8 +305,7 @@ impl App {
         let home = util::home_dir();
         let left = Panel::from_state(&st.left, sh, if args.is_empty() { home.clone() } else { cwd.clone() });
         let right = Panel::from_state(&st.right, sh, home);
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let drives = drives::start_monitor(ctx.clone());
+        let drives = drives::start_monitor(notifier.clone());
         App {
             panels: [left, right],
             active: st.active_side.min(1),
@@ -257,8 +332,6 @@ impl App {
             quick_view: false,
             qv: None,
             drives,
-            key_queue: Vec::new(),
-            reinject: Vec::new(),
             modifiers: Modifiers::NONE,
             clipboard: None,
             quick: None,
@@ -270,17 +343,31 @@ impl App {
             last_poll: 0.0,
             status: None,
             drag: None,
-            list_rects: [Rect::NOTHING; 2],
+            drag_pos: None,
+            press: None,
+            split_drag: false,
+            sb_drag: None,
+            pending_action: None,
+            list_rects: [Bounds::default(); 2],
             last_click: None,
             header_text: Default::default(),
-            cmd_rect: Rect::NOTHING,
+            cmd_rect: Bounds::default(),
             rename: None,
-            applied_style: None,
             size_jobs: Vec::new(),
             now: 0.0,
-            ctx,
-            #[cfg(target_os = "macos")]
-            native_menu: None,
+            started: Instant::now(),
+            notifier,
+            focus: None,
+            geo: Rc::new(RefCell::new(Geometry::default())),
+            popup: None,
+            listers: Vec::new(),
+            window_geom: st.window,
+            native_menu: false,
+            native_menu_shown: None,
+            save_on_exit: false,
+            last_save: 0.0,
+            title_moving: Rc::default(),
+            quit_requested: false,
         }
     }
 
@@ -295,6 +382,7 @@ impl App {
             cmd_history: self.cmd_history.iter().take(100).cloned().collect(),
             last_select_mask: self.last_select_mask.clone(),
             last_find_mask: self.last_find_mask.clone(),
+            window: self.window_geom,
         }
     }
 
@@ -403,83 +491,322 @@ impl App {
 
     // ------------------------------------------------------------ keyboard
 
-    /// Called from `raw_input_hook`: route keyboard events to the panels.
-    pub(crate) fn hook_input(&mut self, raw: &mut egui::RawInput) {
-        for ev in &raw.events {
-            match ev {
-                Event::ModifiersChanged(m) | Event::Key { modifiers: m, .. } => self.modifiers = *m,
-                Event::WindowFocused(false) => self.modifiers = Modifiers::NONE,
-                _ => {}
-            }
+    /// Seconds since the start (for blinking, status messages, double-clicks).
+    pub(crate) fn clock(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// A key-down in the main window. Returns whether the key was used; an unused
+    /// key types its character (through the input handler: `on_text` or the
+    /// focused text field).
+    ///
+    /// `prefer_text`: the platform says the key types a character even with
+    /// modifiers held (AltGr on Windows), so it must not run a shortcut.
+    pub(crate) fn on_key(&mut self, kp: &KeyPress, prefer_text: bool, cx: &mut gpui::App) -> bool {
+        self.now = self.clock();
+        self.modifiers = kp.mods;
+        if self.popup.is_some() {
+            return self.popup_key(kp, cx);
         }
-        if !self.reinject.is_empty() {
-            let mut v = std::mem::take(&mut self.reinject);
-            v.append(&mut raw.events);
-            raw.events = v;
+        if self.ops.iter().any(|o| !o.background) {
+            self.op_key(kp);
+            return true;
         }
-        if self.panel_mode() {
-            let mut keep = Vec::with_capacity(raw.events.len());
-            for ev in raw.events.drain(..) {
-                match ev {
-                    Event::Key { .. }
-                    | Event::Text(_)
-                    | Event::Copy
-                    | Event::Cut
-                    | Event::Paste(_)
-                    | Event::PasteImage(_) => self.key_queue.push(ev),
-                    other => keep.push(other),
-                }
+        if prefer_text && kp.text.as_deref().is_some_and(|t| !t.chars().any(char::is_control)) {
+            return false;
+        }
+        if self.rename.is_some() {
+            return self.rename_key(kp, cx);
+        }
+        if self.dialog.is_some() {
+            return self.dialog_key(kp, cx);
+        }
+        self.handle_key(cx, kp.key, kp.mods, kp.text.as_deref())
+    }
+
+    /// Keys while a foreground file operation shows its progress.
+    fn op_key(&mut self, kp: &KeyPress) {
+        if kp.key != Key::Escape {
+            return;
+        }
+        if let Some(op) = self.ops.iter().find(|o| !o.background) {
+            if op.progress.lock().unwrap().question.is_some() {
+                let _ = op.answer_tx.send(ops::Answer::Cancel);
+            } else {
+                op.cancel.store(true, Ordering::Relaxed);
             }
-            raw.events = keep;
         }
     }
 
-    pub(crate) fn process_keys(&mut self, ctx: &egui::Context) {
-        let events = std::mem::take(&mut self.key_queue);
-        let mut i = 0;
-        while i < events.len() {
-            if !self.panel_mode() {
-                // A dialog was opened by an earlier key: give the rest to egui next frame.
-                self.reinject.extend(events[i..].iter().cloned());
-                ctx.request_repaint();
-                break;
-            }
-            match &events[i] {
-                Event::Key {
-                    key,
-                    physical_key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => {
-                    let next_text = match events.get(i + 1) {
-                        Some(Event::Text(t)) => Some(t.clone()),
-                        _ => None,
-                    };
-                    if self.handle_key(ctx, *key, *physical_key, *modifiers, next_text.as_deref())
-                        && next_text.is_some()
-                    {
-                        i += 1;
-                    }
+    /// Apply a text-field key result (clipboard). Returns whether the key was used.
+    fn field_result(field: &mut TextField, r: FieldKey, cx: &mut gpui::App) -> bool {
+        match r {
+            FieldKey::Ignored => false,
+            FieldKey::Handled => true,
+            FieldKey::Copy(t) | FieldKey::Cut(t) => {
+                if !t.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t));
                 }
-                Event::Text(t) => self.handle_text(ctx, t),
-                Event::Copy => self.action(ctx, Action::CopyClipboard),
-                Event::Cut => {
-                    // On Windows egui maps Shift+Del to Cut.
-                    if self.modifiers.shift && !self.modifiers.ctrl && !self.modifiers.command {
-                        if self.cmd.is_empty() {
-                            self.action(ctx, Action::DeletePermanent);
-                        }
-                    } else {
-                        self.action(ctx, Action::CutClipboard);
-                    }
-                }
-                Event::Paste(s) => self.paste(ctx, Some(s.clone())),
-                Event::PasteImage(_) => self.paste(ctx, None),
-                _ => {}
+                true
             }
-            i += 1;
+            FieldKey::Paste => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    field.insert(&t.replace(['\r', '\n'], " "));
+                }
+                true
+            }
         }
+    }
+
+    fn rename_key(&mut self, kp: &KeyPress, cx: &mut gpui::App) -> bool {
+        match kp.key {
+            Key::Escape => {
+                self.rename = None;
+                true
+            }
+            Key::Enter => {
+                if let Some(r) = self.rename.take() {
+                    self.commit_rename(r);
+                }
+                true
+            }
+            _ => {
+                let Some(r) = self.rename.as_mut() else { return false };
+                let res = r.field.key(kp);
+                Self::field_result(&mut r.field, res, cx)
+            }
+        }
+    }
+
+    fn dialog_key(&mut self, kp: &KeyPress, cx: &mut gpui::App) -> bool {
+        let Some(d) = self.dialog.as_mut() else { return false };
+        if let Some(f) = d.field_mut() {
+            let res = f.key(kp);
+            let used = !matches!(res, FieldKey::Ignored);
+            if Self::field_result(f, res, cx) || used {
+                d.edited();
+                return true;
+            }
+        }
+        let notifier = self.notifier.clone();
+        let out = d.key(kp, &notifier);
+        let used = !matches!(out, DlgOut::Ignored);
+        self.apply_dialog_out(cx, out);
+        used
+    }
+
+    /// Typed text (from the input handler) while the panels have the keyboard.
+    pub(crate) fn on_text(&mut self, t: &str) {
+        self.now = self.clock();
+        if !self.panel_mode() || self.popup.is_some() {
+            return;
+        }
+        let t: String = t.chars().filter(|c| !c.is_control()).collect();
+        if !t.is_empty() {
+            self.handle_text(&t);
+        }
+    }
+
+    /// Text typed into the field that has the keyboard (dialog or inline rename).
+    pub(crate) fn field_mut(&mut self) -> Option<&mut TextField> {
+        if self.popup.is_some() || self.ops.iter().any(|o| !o.background) {
+            return None;
+        }
+        if let Some(r) = self.rename.as_mut() {
+            return Some(&mut r.field);
+        }
+        self.dialog.as_mut().and_then(|d| d.field_mut())
+    }
+
+    pub(crate) fn field_ref(&self) -> Option<&TextField> {
+        if self.popup.is_some() || self.ops.iter().any(|o| !o.background) {
+            return None;
+        }
+        if let Some(r) = self.rename.as_ref() {
+            return Some(&r.field);
+        }
+        self.dialog.as_ref().and_then(|d| d.field())
+    }
+
+    /// The focused field's text changed (Multi-Rename updates its preview).
+    pub(crate) fn field_edited(&mut self) {
+        if self.rename.is_none() {
+            if let Some(d) = self.dialog.as_mut() {
+                d.edited();
+            }
+        }
+    }
+
+    /// A dialog result: keep the dialog, or close it and carry out the result.
+    pub(crate) fn apply_dialog_out(&mut self, cx: &mut gpui::App, out: DlgOut) {
+        match out {
+            DlgOut::Keep | DlgOut::Ignored => {}
+            DlgOut::ChooserDelete { .. } => self.handle_dialog_out(cx, out),
+            DlgOut::Popup(kind, pos) => self.open_popup(kind, pos),
+            other => {
+                self.dialog = None;
+                self.handle_dialog_out(cx, other);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ popups
+
+    pub(crate) fn open_popup(&mut self, kind: PopupKind, pos: Point<Pixels>) {
+        let (items, picks): (Vec<PopupItem>, Vec<PopupPick>) = match &kind {
+            PopupKind::MainMenu(i) => {
+                let menus = self.menu_model();
+                let Some(m) = menus.get(*i) else { return };
+                m.items
+                    .iter()
+                    .map(|it| match it {
+                        crate::menu::MenuItem::Separator => (PopupItem::Separator, PopupPick::None),
+                        crate::menu::MenuItem::Item {
+                            label,
+                            shortcut,
+                            action,
+                            checked,
+                        } => (
+                            PopupItem::Item {
+                                label: label.clone(),
+                                shortcut: shortcut.to_string(),
+                                checked: *checked,
+                                enabled: true,
+                            },
+                            PopupPick::Action(*action),
+                        ),
+                    })
+                    .unzip()
+            }
+            PopupKind::Context => {
+                let mut v = Vec::new();
+                for (label, key, a) in [
+                    ("Open", "Enter", Some(Action::Enter)),
+                    ("View", "F3", Some(Action::View)),
+                    ("Edit", "F4", Some(Action::Edit)),
+                    ("", "", None),
+                    ("Copy…", "F5", Some(Action::Copy)),
+                    ("Move…", "F6", Some(Action::Move)),
+                    ("Rename", "Shift+F6", Some(Action::RenameInline)),
+                    ("Delete", "F8", Some(Action::Delete)),
+                    ("", "", None),
+                    ("Copy to clipboard", "Ctrl+C", Some(Action::CopyClipboard)),
+                    ("Cut to clipboard", "Ctrl+X", Some(Action::CutClipboard)),
+                    ("Paste", "Ctrl+V", Some(Action::PasteClipboard)),
+                    ("Copy full path", "", Some(Action::CopyFullNames)),
+                    ("", "", None),
+                    ("Pack…", "Alt+F5", Some(Action::Pack)),
+                    ("Open terminal here", "", Some(Action::Terminal)),
+                    ("Properties", "Alt+Enter", Some(Action::Properties)),
+                ] {
+                    match a {
+                        Some(a) => v.push((PopupItem::item(label, key), PopupPick::Action(a))),
+                        None => v.push((PopupItem::Separator, PopupPick::None)),
+                    }
+                }
+                v.into_iter().unzip()
+            }
+            PopupKind::Drives(side) => {
+                let drives = self.drives.lock().unwrap().clone();
+                drives
+                    .iter()
+                    .map(|d| {
+                        (
+                            PopupItem::item(format!("{}   {}", d.label, d.path.display()), ""),
+                            PopupPick::Drive(*side, d.path.clone()),
+                        )
+                    })
+                    .unzip()
+            }
+            PopupKind::MrtCase => {
+                let cur = match &self.dialog {
+                    Some(Dialog::MultiRename(m)) => m.mr.case,
+                    _ => return,
+                };
+                crate::multirename::CaseMode::ALL
+                    .iter()
+                    .map(|c| (PopupItem::check(c.label(), "", *c == cur), PopupPick::Case(*c)))
+                    .unzip()
+            }
+        };
+        self.popup = Some(Popup {
+            kind,
+            pos,
+            items,
+            picks,
+            hover: None,
+        });
+    }
+
+    /// An item of the open popup was chosen.
+    pub(crate) fn popup_pick(&mut self, i: usize, cx: &mut gpui::App) {
+        let Some(p) = self.popup.take() else { return };
+        match p.picks.get(i).cloned().unwrap_or(PopupPick::None) {
+            PopupPick::None => {}
+            PopupPick::Action(a) => self.action(cx, a),
+            PopupPick::Drive(side, path) => {
+                self.active = side;
+                self.quick = None;
+                self.go(side, Location::Fs(path), None);
+            }
+            PopupPick::Case(c) => {
+                if let Some(Dialog::MultiRename(m)) = self.dialog.as_mut() {
+                    m.mr.case = c;
+                    m.mr.mark_dirty();
+                    m.mr.update_preview();
+                }
+            }
+        }
+    }
+
+    fn popup_key(&mut self, kp: &KeyPress, cx: &mut gpui::App) -> bool {
+        let Some(p) = self.popup.as_mut() else { return false };
+        let n = p.items.len();
+        let selectable =
+            |items: &[PopupItem], i: usize| matches!(items.get(i), Some(PopupItem::Item { enabled: true, .. }));
+        match kp.key {
+            Key::Escape => self.popup = None,
+            Key::ArrowDown | Key::ArrowUp if n > 0 => {
+                let down = kp.key == Key::ArrowDown;
+                let mut i = p.hover.unwrap_or(if down { n - 1 } else { 0 });
+                for _ in 0..n {
+                    i = if down { (i + 1) % n } else { (i + n - 1) % n };
+                    if selectable(&p.items, i) {
+                        p.hover = Some(i);
+                        break;
+                    }
+                }
+            }
+            Key::ArrowLeft | Key::ArrowRight => {
+                if let PopupKind::MainMenu(m) = p.kind {
+                    let count = self.menu_model().len();
+                    let next = if kp.key == Key::ArrowRight {
+                        (m + 1) % count
+                    } else {
+                        (m + count - 1) % count
+                    };
+                    let pos = self.menu_title_pos(next);
+                    self.open_popup(PopupKind::MainMenu(next), pos);
+                }
+            }
+            Key::Enter | Key::Space => {
+                if let Some(i) = p.hover {
+                    self.popup_pick(i, cx);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Where the drop-down of main menu `i` opens (below its title).
+    pub(crate) fn menu_title_pos(&self, i: usize) -> Point<Pixels> {
+        self.geo
+            .borrow()
+            .fields
+            .get(&(MENU_TITLE_BASE + i))
+            .map(|b| gpui::point(b.origin.x, b.origin.y + b.size.height))
+            .unwrap_or_default()
     }
 
     fn quick_jump(&mut self) {
@@ -498,9 +825,9 @@ impl App {
     }
 
     /// Keys while the quick search / filter box is open. Some(consumed) = handled.
-    fn quick_key(&mut self, ctx: &egui::Context, key: Key, m: Modifiers, text: Option<&str>) -> Option<bool> {
+    fn quick_key(&mut self, cx: &mut gpui::App, key: Key, m: Modifiers, text: Option<&str>) -> Option<bool> {
         let q = self.quick.as_mut()?;
-        let ctrl = m.ctrl || m.mac_cmd;
+        let ctrl = m.command();
         match key {
             Key::Escape => {
                 if q.filter {
@@ -526,7 +853,7 @@ impl App {
                 let filter = q.filter;
                 self.quick = None;
                 if !filter {
-                    self.action(ctx, Action::Enter);
+                    self.action(cx, Action::Enter);
                 }
                 Some(true)
             }
@@ -545,12 +872,12 @@ impl App {
                 Some(true)
             }
             _ => {
-                if let Some(s) = text.filter(|_| !ctrl) {
+                if let Some(s) = text.filter(|t| !ctrl && !t.chars().any(char::is_control)) {
                     q.text.push_str(s);
                     self.quick_jump();
                     return Some(true);
                 }
-                if let Some(c) = key_char(key).filter(|_| m.alt && !ctrl) {
+                if let Some(c) = key.char().filter(|_| m.alt && !ctrl) {
                     q.text.push(c);
                     self.quick_jump();
                     return Some(true);
@@ -568,7 +895,7 @@ impl App {
         }
     }
 
-    fn handle_text(&mut self, ctx: &egui::Context, t: &str) {
+    fn handle_text(&mut self, t: &str) {
         if let Some(q) = &mut self.quick {
             q.text.push_str(t);
             self.quick_jump();
@@ -590,42 +917,26 @@ impl App {
             self.quick_jump();
             return;
         }
-        if cmd_empty && t == "*" {
-            self.action(ctx, Action::InvertSel);
-            return;
-        }
-        if cfg!(windows) && cmd_empty && t == "/" {
-            self.action(ctx, Action::RestoreSel);
-            return;
-        }
         if alt {
             return;
         }
         self.insert_cmd(t);
     }
 
-    fn handle_key(
-        &mut self,
-        ctx: &egui::Context,
-        key: Key,
-        phys: Option<Key>,
-        m: Modifiers,
-        text: Option<&str>,
-    ) -> bool {
+    fn handle_key(&mut self, cx: &mut gpui::App, key: Key, m: Modifiers, text: Option<&str>) -> bool {
         if self.quick.as_ref().map(|q| q.side != self.active).unwrap_or(false) {
             self.quick = None;
         }
         if self.quick.is_some() {
-            if let Some(consumed) = self.quick_key(ctx, key, m, text) {
+            if let Some(consumed) = self.quick_key(cx, key, m, text) {
                 return consumed;
             }
         }
-        let ctrl = m.ctrl || m.mac_cmd || (cfg!(target_os = "macos") && m.command);
+        let ctrl = m.command();
         let alt = m.alt;
         let shift = m.shift;
         let plain = !ctrl && !alt;
         let cmd_empty = self.cmd.is_empty();
-        let numpad_plus = phys == Some(Key::Plus);
 
         use Action as A;
         let act: Option<Action> = match key {
@@ -756,15 +1067,20 @@ impl App {
                 return true;
             }
             Key::Space if plain && cmd_empty => {
-                self.space_select(ctx);
+                self.space_select();
                 return true;
             }
-            Key::Plus if ctrl => Some(if shift { A::SelectAllDirs } else { A::SelectAll }),
-            Key::Plus if alt => Some(A::SelectSameExt),
-            Key::Plus if cmd_empty && numpad_plus => Some(if shift { A::SelectGroupDirs } else { A::SelectGroup }),
-            Key::Minus if ctrl => Some(A::UnselectAll),
-            Key::Minus if alt => Some(A::UnselectSameExt),
-            Key::Minus if cmd_empty && plain => Some(A::UnselectGroup),
+            // Numeric keypad: TC's selection keys. (On the main keyboard these
+            // characters go to the command line.)
+            Key::KpPlus if ctrl => Some(if shift { A::SelectAllDirs } else { A::SelectAll }),
+            Key::KpPlus if alt => Some(A::SelectSameExt),
+            Key::KpPlus if cmd_empty => Some(if shift { A::SelectGroupDirs } else { A::SelectGroup }),
+            Key::KpMinus if ctrl => Some(A::UnselectAll),
+            Key::KpMinus if alt => Some(A::UnselectSameExt),
+            Key::KpMinus if cmd_empty => Some(A::UnselectGroup),
+            Key::KpMultiply if ctrl => Some(A::InvertSelAll),
+            Key::KpMultiply if cmd_empty => Some(A::InvertSel),
+            Key::KpDivide if cmd_empty && plain => Some(A::RestoreSel),
 
             Key::A if ctrl => Some(A::SelectAll),
             Key::B if ctrl => Some(A::BranchView),
@@ -792,16 +1108,17 @@ impl App {
                 }
                 return true;
             }
-            Key::Equals | Key::Plus if ctrl && alt => Some(A::FontBigger),
+            Key::Equals | Key::Plus | Key::KpPlus if ctrl && alt => Some(A::FontBigger),
+            Key::Minus | Key::KpMinus if ctrl && alt => Some(A::FontSmaller),
             _ => None,
         };
         if let Some(a) = act {
-            self.action(ctx, a);
+            self.action(cx, a);
             return true;
         }
         // Alt+letter (or Ctrl+Alt+letter) => quick search
         if alt {
-            if let Some(c) = key_char(key) {
+            if let Some(c) = key.char() {
                 let ch = match text {
                     Some(t) if !cfg!(target_os = "macos") && !t.is_empty() => t.to_string(),
                     _ => c.to_string(),
@@ -858,11 +1175,11 @@ impl App {
         t.set_cursor(target);
     }
 
-    fn space_select(&mut self, ctx: &egui::Context) {
+    fn space_select(&mut self) {
         let t = self.tab();
         let Some(e) = t.cursor_entry().cloned() else { return };
         if e.is_dir && !e.is_up && !e.selected && !matches!(t.loc, Location::Archive { .. }) {
-            self.start_size_job(ctx, vec![e.path.clone()], false);
+            self.start_size_job(vec![e.path.clone()], false);
         }
         let t = self.tab_mut();
         let c = t.cursor;
@@ -870,22 +1187,22 @@ impl App {
         t.move_cursor(1);
     }
 
-    pub(crate) fn start_size_job(&mut self, ctx: &egui::Context, dirs: Vec<PathBuf>, summary: bool) {
+    pub(crate) fn start_size_job(&mut self, dirs: Vec<PathBuf>, summary: bool) {
         let results = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
-        let (r, d, c, ctx2) = (results.clone(), done.clone(), cancel.clone(), ctx.clone());
+        let (r, d, c, ctx2) = (results.clone(), done.clone(), cancel.clone(), self.notifier.clone());
         std::thread::spawn(move || {
             for dir in dirs {
                 let (b, f, ds) = crate::listing::dir_size(&dir, &|| c.load(Ordering::Relaxed));
                 r.lock().unwrap().push((dir, b, f, ds));
-                ctx2.request_repaint();
+                ctx2.notify();
                 if c.load(Ordering::Relaxed) {
                     break;
                 }
             }
             d.store(true, Ordering::Release);
-            ctx2.request_repaint();
+            ctx2.notify();
         });
         self.size_jobs.push(SizeJob {
             side: self.active,
@@ -945,7 +1262,7 @@ impl App {
 
     // ------------------------------------------------------------ actions
 
-    pub(crate) fn action(&mut self, ctx: &egui::Context, a: Action) {
+    pub(crate) fn action(&mut self, cx: &mut gpui::App, a: Action) {
         let side = self.active;
         let sh = self.settings.show_hidden;
         match a {
@@ -953,7 +1270,7 @@ impl App {
             Action::About => self.info(
                 "About Dual Commander",
                 format!(
-                    "Dual Commander {}\n\nA fast dual-pane file manager with Total Commander keyboard shortcuts.\nWritten in Rust with egui.",
+                    "Dual Commander {}\n\nA fast dual-pane file manager with Total Commander keyboard shortcuts.\nWritten in Rust with GPUI.",
                     env!("CARGO_PKG_VERSION")
                 ),
             ),
@@ -1006,12 +1323,20 @@ impl App {
                 }
                 if let Some(e) = t.cursor_entry().filter(|e| !e.is_up) {
                     let name = util::file_name_string(&e.path);
+                    // Select the name without the extension, like Total Commander.
+                    let mut field = TextField::new(name.clone());
+                    let n = name.chars().count();
+                    let stem = if e.is_dir {
+                        n
+                    } else {
+                        util::split_ext(&name).0.chars().count()
+                    };
+                    field.select_chars(0, stem);
                     self.rename = Some(InlineRename {
                         side,
                         index: t.cursor,
-                        text: name.clone(),
+                        field,
                         orig: name,
-                        started: false,
                     });
                 }
             }
@@ -1038,9 +1363,9 @@ impl App {
             Action::Unpack => self.unpack_dialog(),
             Action::Find => {
                 let dir = self.cur_dir();
-                self.dialog = Some(Dialog::Find(FindDialog::new(dir, self.last_find_mask.clone())));
+                self.dialog = Some(Dialog::Find(Box::new(FindDialog::new(dir, self.last_find_mask.clone()))));
             }
-            Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::Quit => self.quit(cx),
             Action::DriveLeft | Action::DriveRight => {
                 let s = if a == Action::DriveLeft { 0 } else { 1 };
                 let drives = self.drives.lock().unwrap().clone();
@@ -1317,7 +1642,7 @@ impl App {
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join("\n");
-                ctx.copy_text(text.clone());
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 let cut = a == Action::CutClipboard;
                 self.flash(format!(
                     "{} item(s) {} to clipboard",
@@ -1326,7 +1651,10 @@ impl App {
                 ));
                 self.clipboard = Some(FileClip { paths, cut, text });
             }
-            Action::PasteClipboard => self.paste(ctx, None),
+            Action::PasteClipboard => {
+                let text = cx.read_from_clipboard().and_then(|c| c.text());
+                self.paste(cx, text)
+            }
             Action::Hotlist => self.hotlist_dialog(),
             Action::CalcSpace => {
                 let targets = self.tab().targets();
@@ -1349,7 +1677,7 @@ impl App {
                 let dirs: Vec<PathBuf> = targets.iter().filter(|e| e.is_dir).map(|e| e.path.clone()).collect();
                 let fb: u64 = targets.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
                 let fc = targets.iter().filter(|e| !e.is_dir).count() as u64;
-                self.start_size_job(ctx, dirs, true);
+                self.start_size_job(dirs, true);
                 if let Some(j) = self.size_jobs.last_mut() {
                     j.files_bytes = fb;
                     j.files_count = fc;
@@ -1364,7 +1692,7 @@ impl App {
                         .filter(|e| e.is_dir && !e.is_up)
                         .map(|e| e.path.clone())
                         .collect();
-                    self.start_size_job(ctx, dirs, false);
+                    self.start_size_job(dirs, false);
                 }
             }
             Action::MultiRename => {
@@ -1375,7 +1703,10 @@ impl App {
                 if files.is_empty() {
                     return;
                 }
-                self.dialog = Some(Dialog::MultiRename(MultiRename::new(self.cur_dir(), files)));
+                self.dialog = Some(Dialog::MultiRename(Box::new(MrtDialog::new(MultiRename::new(
+                    self.cur_dir(),
+                    files,
+                )))));
             }
             Action::PathToCmd => {
                 let mut p = self.cur_dir().to_string_lossy().into_owned();
@@ -1438,7 +1769,7 @@ impl App {
                     ));
                 }
             }
-            Action::Options => self.dialog = Some(Dialog::Options(Box::new(self.settings.clone()))),
+            Action::Options => self.dialog = Some(Dialog::Options(Box::new(OptionsDialog::new(self.settings.clone())))),
             Action::ToggleDark => self.settings.dark_mode = !self.settings.dark_mode,
             Action::CopyNames | Action::CopyFullNames => {
                 let names: Vec<String> = self
@@ -1453,7 +1784,7 @@ impl App {
                         }
                     })
                     .collect();
-                ctx.copy_text(names.join("\n"));
+                cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
                 self.flash(format!("{} name(s) copied to clipboard", names.len()));
             }
             Action::FontBigger => self.settings.font_size = (self.settings.font_size + 1.0).min(24.0),
@@ -1552,8 +1883,7 @@ impl App {
         }
         if e.is_dir {
             if !matches!(t.loc, Location::Archive { .. }) {
-                let ctx = self.ctx.clone();
-                self.start_size_job(&ctx, vec![e.path.clone()], false);
+                self.start_size_job(vec![e.path.clone()], false);
             }
             return;
         }
@@ -1984,8 +2314,8 @@ impl App {
         });
     }
 
-    fn paste(&mut self, ctx: &egui::Context, text: Option<String>) {
-        let _ = ctx;
+    fn paste(&mut self, cx: &mut gpui::App, text: Option<String>) {
+        let _ = cx;
         let use_files = match (&self.clipboard, &text) {
             (Some(c), Some(t)) => c.text.trim() == t.trim(),
             (Some(_), None) => true,
@@ -2051,18 +2381,17 @@ impl App {
 
     pub(crate) fn start_op(&mut self, req: OpRequest) {
         let id = self.next_id();
-        let ctx = self.ctx.clone();
-        let h = ops::start(id, req, self.active, ctx);
+        let h = ops::start(id, req, self.active, self.notifier.clone());
         self.ops.push(h);
     }
 
     // ------------------------------------------------------------ dialog results
 
-    pub(crate) fn handle_dialog_out(&mut self, ctx: &egui::Context, out: DlgOut) {
+    pub(crate) fn handle_dialog_out(&mut self, cx: &mut gpui::App, out: DlgOut) {
         let side = self.active;
         let sh = self.settings.show_hidden;
         match out {
-            DlgOut::Keep | DlgOut::Close => {}
+            DlgOut::Keep | DlgOut::Close | DlgOut::Ignored | DlgOut::Popup(..) => {}
             DlgOut::Confirm(ConfirmAction::Delete { paths, trash }) => {
                 self.start_op(OpRequest {
                     kind: OpKind::Delete { trash },
@@ -2270,12 +2599,12 @@ impl App {
             }
             DlgOut::RenamedClose => self.reload_all(),
         }
-        let _ = ctx;
+        let _ = cx;
     }
 
     /// Commit an inline rename (Shift+F6).
     pub(crate) fn commit_rename(&mut self, r: InlineRename) {
-        let new = r.text.trim().to_string();
+        let new = r.field.text.trim().to_string();
         if new.is_empty() || new == r.orig {
             return;
         }
@@ -2319,52 +2648,8 @@ impl App {
     }
 }
 
-/// Letter or digit represented by a key (for Alt+letter quick search).
-pub(crate) fn key_char(k: Key) -> Option<char> {
-    let name = k.name();
-    let mut it = name.chars();
-    let c = it.next()?;
-    if it.next().is_none() && c.is_ascii_alphanumeric() {
-        return Some(c.to_ascii_lowercase());
-    }
-    match k {
-        Key::Num0 => Some('0'),
-        Key::Num1 => Some('1'),
-        Key::Num2 => Some('2'),
-        Key::Num3 => Some('3'),
-        Key::Num4 => Some('4'),
-        Key::Num5 => Some('5'),
-        Key::Num6 => Some('6'),
-        Key::Num7 => Some('7'),
-        Key::Num8 => Some('8'),
-        Key::Num9 => Some('9'),
-        Key::Period => Some('.'),
-        Key::Minus => Some('-'),
-        _ => None,
-    }
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.frame_ui(ui);
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        eframe::set_value(storage, STORAGE_KEY, &self.persisted());
-    }
-
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        for op in &self.ops {
-            op.cancel.store(true, Ordering::Relaxed);
-            let _ = op.answer_tx.send(ops::Answer::Cancel);
-        }
-        ops::cleanup_temp();
-    }
-
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        self.hook_input(raw_input);
-    }
-}
+/// Ids above this in [`Geometry::fields`] are the in-window main menu titles.
+pub const MENU_TITLE_BASE: usize = 2000;
 
 #[cfg(test)]
 mod tests;

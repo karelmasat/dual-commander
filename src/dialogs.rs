@@ -1,11 +1,19 @@
-//! Modal dialogs. Each dialog renders itself and returns a [`DlgOut`] that the
-//! application then executes (so dialogs never need mutable access to the app).
+//! Modal dialogs: their state and behaviour.
+//!
+//! A dialog never touches the application. Keys ([`Dialog::key`]) and mouse
+//! clicks ([`Dialog::msg`], sent by the dialog's view in `dialogs_ui.rs`) return
+//! a [`DlgOut`] that the application then carries out. Typed text goes straight
+//! into the focused [`TextField`] ([`Dialog::field_mut`]).
 
+use crate::app::PopupKind;
 use crate::config::Settings;
-use crate::multirename::{CaseMode, MultiRename};
+use crate::keys::{Key, KeyPress};
+use crate::multirename::MultiRename;
+use crate::notify::Notifier;
 use crate::search::{self, FindJob, FindParams};
+use crate::text_field::TextField;
 use crate::util;
-use eframe::egui::{self, Key, RichText};
+use gpui::{Pixels, Point, ScrollStrategy, UniformListScrollHandle};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -46,36 +54,47 @@ pub enum InputKind {
     ShowMask,
 }
 
+#[derive(Clone, Debug)]
 pub struct InputDialog {
     pub title: String,
     pub label: String,
-    pub value: String,
+    pub value: TextField,
     pub kind: InputKind,
-    /// Character range to pre-select (default: all).
-    pub select: Option<(usize, usize)>,
     pub check: Option<(String, bool)>,
-    focused: bool,
+    /// 0: the text field, 1: the check box.
+    pub focus: usize,
 }
 
 impl InputDialog {
+    /// The whole value starts selected (typing replaces it).
     pub fn new(title: &str, label: &str, value: String, kind: InputKind) -> Self {
+        let mut field = TextField::new(value);
+        field.select_all();
         InputDialog {
             title: title.into(),
             label: label.into(),
-            value,
+            value: field,
             kind,
-            select: None,
             check: None,
-            focused: false,
+            focus: 0,
         }
     }
     pub fn with_check(mut self, label: &str, v: bool) -> Self {
         self.check = Some((label.into(), v));
         self
     }
+    /// Pre-select characters `a..b` of the value instead of all of it.
     pub fn with_select(mut self, a: usize, b: usize) -> Self {
-        self.select = Some((a, b));
+        self.value.select_chars(a, b);
         self
+    }
+
+    fn out(&self) -> DlgOut {
+        DlgOut::Input {
+            kind: self.kind.clone(),
+            value: self.value.text.clone(),
+            check: self.check.as_ref().map(|c| c.1).unwrap_or(false),
+        }
     }
 }
 
@@ -100,7 +119,7 @@ pub struct ChooserItem {
     pub label: String,
     pub detail: String,
     pub value: ChooserValue,
-    /// Keyboard accelerator (drive letter).
+    /// Keyboard accelerator (drive letter, hotlist number).
     pub key: Option<char>,
 }
 
@@ -110,49 +129,358 @@ pub struct Chooser {
     pub selected: usize,
     pub kind: ChooserKind,
     pub side: usize,
-    scroll_to: bool,
+    pub scroll: UniformListScrollHandle,
 }
 
 impl Chooser {
     pub fn new(title: &str, items: Vec<ChooserItem>, selected: usize, kind: ChooserKind, side: usize) -> Self {
+        let scroll = UniformListScrollHandle::new();
+        scroll.scroll_to_item(selected, ScrollStrategy::Nearest);
         Chooser {
             title: title.into(),
             items,
             selected,
             kind,
             side,
-            scroll_to: true,
+            scroll,
         }
+    }
+
+    fn select(&mut self, i: usize) {
+        self.selected = i;
+        self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+    }
+
+    fn choose(&self, i: usize) -> DlgOut {
+        match self.items.get(i) {
+            Some(it) => DlgOut::Choose {
+                kind: self.kind,
+                side: self.side,
+                value: it.value.clone(),
+            },
+            None => DlgOut::Keep,
+        }
+    }
+
+    fn key(&mut self, kp: &KeyPress) -> DlgOut {
+        let n = self.items.len();
+        let last = n.saturating_sub(1);
+        match kp.key {
+            Key::ArrowDown => self.select((self.selected + 1).min(last)),
+            Key::ArrowUp => self.select(self.selected.saturating_sub(1)),
+            Key::Home => self.select(0),
+            Key::End => self.select(last),
+            Key::PageDown => self.select((self.selected + 10).min(last)),
+            Key::PageUp => self.select(self.selected.saturating_sub(10)),
+            Key::Enter => return self.choose(self.selected),
+            Key::Escape => return DlgOut::Close,
+            Key::Delete => {
+                if let Some(it) = self.items.get(self.selected) {
+                    if matches!(
+                        self.kind,
+                        ChooserKind::Hotlist | ChooserKind::History | ChooserKind::CmdHistory
+                    ) && matches!(it.value, ChooserValue::Path(_) | ChooserValue::Text(_))
+                    {
+                        let v = it.value.clone();
+                        self.items.remove(self.selected);
+                        let s = self.selected.min(self.items.len().saturating_sub(1));
+                        self.select(s);
+                        return DlgOut::ChooserDelete {
+                            kind: self.kind,
+                            value: v,
+                        };
+                    }
+                }
+            }
+            _ => {
+                // Accelerators: the typed character (drive letter, hotlist number).
+                let ch = kp
+                    .text
+                    .as_deref()
+                    .and_then(|t| t.chars().next())
+                    .or_else(|| kp.key.char())
+                    .map(|c| c.to_ascii_lowercase());
+                if let Some(i) = ch
+                    .filter(|_| !kp.mods.command())
+                    .and_then(|ch| self.items.iter().position(|it| it.key == Some(ch)))
+                {
+                    return self.choose(i);
+                }
+                return DlgOut::Ignored;
+            }
+        }
+        DlgOut::Keep
     }
 }
 
 pub struct FindDialog {
-    pub masks: String,
-    pub dir: String,
-    pub text: String,
+    pub masks: TextField,
+    pub dir: TextField,
+    pub text: TextField,
     pub case: bool,
     pub subdirs: bool,
     pub job: Option<FindJob>,
     pub results: Vec<PathBuf>,
     pub selected: usize,
     pub error: Option<String>,
-    focused: bool,
+    pub status: String,
+    pub running: bool,
+    /// 0..=2: the text fields; 3: the result list.
+    pub focus: usize,
+    pub scroll: UniformListScrollHandle,
 }
 
 impl FindDialog {
     pub fn new(dir: PathBuf, masks: String) -> Self {
+        let mut masks = TextField::new(masks);
+        masks.select_all();
         FindDialog {
             masks,
-            dir: dir.to_string_lossy().into_owned(),
-            text: String::new(),
+            dir: TextField::new(dir.to_string_lossy().into_owned()),
+            text: TextField::new(""),
             case: false,
             subdirs: true,
             job: None,
             results: Vec::new(),
             selected: 0,
             error: None,
-            focused: false,
+            status: String::new(),
+            running: false,
+            focus: 0,
+            scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    fn start(&mut self, notifier: &Notifier) {
+        self.results.clear();
+        self.selected = 0;
+        self.error = None;
+        let dir = PathBuf::from(self.dir.text.trim());
+        if !dir.is_dir() {
+            self.error = Some(format!("Not a directory: {}", dir.display()));
+            return;
+        }
+        let params = FindParams {
+            start: dir,
+            masks: self.masks.text.clone(),
+            text: self.text.text.clone(),
+            case_sensitive: self.case,
+            subdirs: self.subdirs,
+            find_dirs: true,
+        };
+        match search::start(params, notifier.clone()) {
+            Ok(j) => {
+                self.job = Some(j);
+                self.running = true;
+                // Enter now opens the selected result.
+                self.focus = 3;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(j) = &self.job {
+            j.stop();
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        self.selected = i;
+        self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+    }
+
+    fn feed(&self) -> DlgOut {
+        DlgOut::FindFeed {
+            base: PathBuf::from(&self.dir.text),
+            items: self.results.clone(),
+            masks: self.masks.text.clone(),
+        }
+    }
+
+    /// Pull new results from the search thread. Returns whether anything changed.
+    pub fn poll(&mut self) -> bool {
+        let Some(job) = &self.job else { return false };
+        let g = job.shared.lock().unwrap();
+        let mut changed = false;
+        if g.results.len() > self.results.len() {
+            self.results.extend_from_slice(&g.results[self.results.len()..]);
+            changed = true;
+        }
+        let running = !g.done;
+        let status = if running {
+            format!("Searching: {}", g.current)
+        } else {
+            format!(
+                "Search finished: {} file(s) found, {} folder(s) searched",
+                self.results.len(),
+                g.scanned_dirs
+            )
+        };
+        drop(g);
+        if status != self.status || running != self.running {
+            changed = true;
+        }
+        self.status = status;
+        self.running = running;
+        changed
+    }
+
+    fn key(&mut self, kp: &KeyPress, notifier: &Notifier) -> DlgOut {
+        let n = self.results.len();
+        let last = n.saturating_sub(1);
+        match kp.key {
+            Key::ArrowDown if n > 0 => self.select((self.selected + 1).min(last)),
+            Key::ArrowUp => self.select(self.selected.saturating_sub(1)),
+            Key::PageDown if n > 0 => self.select((self.selected + 15).min(last)),
+            Key::PageUp => self.select(self.selected.saturating_sub(15)),
+            Key::Tab => {
+                self.focus = if kp.mods.shift {
+                    (self.focus + 3) % 4
+                } else {
+                    (self.focus + 1) % 4
+                }
+            }
+            Key::Enter => {
+                if self.focus < 3 || n == 0 {
+                    self.start(notifier);
+                } else if let Some(p) = self.results.get(self.selected) {
+                    return DlgOut::FindGoTo(p.clone());
+                }
+            }
+            Key::F3 => {
+                if let Some(p) = self.results.get(self.selected) {
+                    return DlgOut::FindView(p.clone());
+                }
+            }
+            Key::Escape => {
+                if self.running {
+                    self.stop();
+                } else {
+                    return DlgOut::Close;
+                }
+            }
+            _ => return DlgOut::Ignored,
+        }
+        DlgOut::Keep
+    }
+}
+
+/// The Multi-Rename tool with its text fields.
+pub struct MrtDialog {
+    pub mr: MultiRename,
+    /// mask, extension mask, search, replace, counter start, step, digits
+    pub fields: Vec<TextField>,
+    pub focus: usize,
+    pub scroll: UniformListScrollHandle,
+}
+
+impl MrtDialog {
+    pub fn new(mr: MultiRename) -> Self {
+        let fields = vec![
+            TextField::new(mr.mask.clone()),
+            TextField::new(mr.ext_mask.clone()),
+            TextField::new(mr.search.clone()),
+            TextField::new(mr.replace.clone()),
+            TextField::new(mr.counter_start.to_string()),
+            TextField::new(mr.counter_step.to_string()),
+            TextField::new(mr.counter_digits.to_string()),
+        ];
+        MrtDialog {
+            mr,
+            fields,
+            focus: 0,
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    /// Copy the fields into the rename settings and refresh the preview.
+    fn sync(&mut self) {
+        let f = &self.fields;
+        let m = &mut self.mr;
+        m.mask = f[0].text.clone();
+        m.ext_mask = f[1].text.clone();
+        m.search = f[2].text.clone();
+        m.replace = f[3].text.clone();
+        if let Ok(v) = f[4].text.trim().parse() {
+            m.counter_start = v;
+        }
+        if let Ok(v) = f[5].text.trim().parse() {
+            m.counter_step = v;
+        }
+        if let Ok(v) = f[6].text.trim().parse::<usize>() {
+            m.counter_digits = v.clamp(1, 10);
+        }
+        m.mark_dirty();
+        m.update_preview();
+    }
+}
+
+/// The Options dialog: a copy of the settings being edited.
+pub struct OptionsDialog {
+    pub s: Settings,
+    /// date format, editor, terminal
+    pub fields: Vec<TextField>,
+    /// 0..=2: the text fields.
+    pub focus: usize,
+}
+
+impl OptionsDialog {
+    pub fn new(s: Settings) -> Self {
+        let fields = vec![
+            TextField::new(s.date_format.clone()),
+            TextField::new(s.editor.clone()),
+            TextField::new(s.terminal.clone()),
+        ];
+        OptionsDialog { s, fields, focus: 0 }
+    }
+
+    fn settings(&self) -> Settings {
+        let mut s = self.s.clone();
+        s.date_format = self.fields[0].text.clone();
+        s.editor = self.fields[1].text.clone();
+        s.terminal = self.fields[2].text.clone();
+        s
+    }
+
+    /// The check boxes, in display order: (label, value).
+    pub fn toggles(&self) -> [(&'static str, bool); 11] {
+        let s = &self.s;
+        [
+            ("Show hidden / system files", s.show_hidden),
+            ("Dark mode", s.dark_mode),
+            ("Show file sizes as k / M / G", s.dynamic_sizes),
+            ("Show drive button bars", s.show_drive_buttons),
+            ("Show command line", s.show_command_line),
+            ("Show function key buttons", s.show_function_keys),
+            ("Num + / Num * also select directories", s.select_dirs_with_files),
+            (
+                "F8 / Del moves to trash (Shift+F8 deletes permanently)",
+                s.delete_to_trash,
+            ),
+            ("Confirm before deleting", s.confirm_delete),
+            ("Run editor in a terminal (vim, nano, ...)", s.editor_in_terminal),
+            ("Wrap lines", s.viewer_wrap),
+        ]
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let s = &mut self.s;
+        let v = match i {
+            0 => &mut s.show_hidden,
+            1 => &mut s.dark_mode,
+            2 => &mut s.dynamic_sizes,
+            3 => &mut s.show_drive_buttons,
+            4 => &mut s.show_command_line,
+            5 => &mut s.show_function_keys,
+            6 => &mut s.select_dirs_with_files,
+            7 => &mut s.delete_to_trash,
+            8 => &mut s.confirm_delete,
+            9 => &mut s.editor_in_terminal,
+            10 => &mut s.viewer_wrap,
+            _ => return,
+        };
+        *v = !*v;
     }
 }
 
@@ -168,19 +496,21 @@ pub enum Dialog {
     },
     Input(InputDialog),
     Chooser(Chooser),
-    Find(FindDialog),
-    MultiRename(MultiRename),
+    Find(Box<FindDialog>),
+    MultiRename(Box<MrtDialog>),
     Properties {
         title: String,
         lines: Vec<(String, String)>,
     },
-    Options(Box<Settings>),
+    Options(Box<OptionsDialog>),
     Help,
 }
 
 pub enum DlgOut {
     /// Keep the dialog open.
     Keep,
+    /// The key was not used by the dialog (it may type a character).
+    Ignored,
     Close,
     Confirm(ConfirmAction),
     Input {
@@ -207,667 +537,295 @@ pub enum DlgOut {
     OptionsSave(Box<Settings>),
     /// Multi-rename finished (panel must be reloaded).
     RenamedClose,
+    /// Open a popup menu (a combo box of the dialog) at a window position.
+    Popup(PopupKind, Point<Pixels>),
 }
 
-fn modal_frame(ctx: &egui::Context, id: &str, title: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Modal::new(egui::Id::unique(id)).show(ctx, |ui| {
-        ui.set_width(width);
-        ui.heading(title);
-        ui.add_space(6.0);
-        add(ui);
-    });
+/// Mouse actions in a dialog's view.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DlgMsg {
+    Ok,
+    Cancel,
+    /// Click into text field `field`, at byte offset `at` (`extend`: Shift held).
+    FieldClick {
+        field: usize,
+        at: usize,
+        extend: bool,
+    },
+    /// Check box `i` was clicked.
+    Toggle(usize),
+    /// Quick search option of the Options dialog: letters only?
+    QuickLetters(bool),
+    /// Font size steppers of the Options dialog (0: panels, 1: Lister).
+    Step(usize, i32),
+    Defaults,
+    /// A list row (chooser, find results) was clicked; `double`: double-click.
+    Row(usize, bool),
+    FindStart,
+    FindStop,
+    FindGoTo,
+    FindView,
+    FindFeed,
+    MrtStart,
+    MrtUndo,
+    MrtCase(Point<Pixels>),
 }
 
-fn key(ctx: &egui::Context, k: Key) -> bool {
-    ctx.input(|i| i.key_pressed(k))
-}
-
-pub fn show(dialog: &mut Dialog, ctx: &egui::Context) -> DlgOut {
-    match dialog {
-        Dialog::Message { title, text } => {
-            let mut out = DlgOut::Keep;
-            modal_frame(ctx, "dlg_msg", title, 460.0, |ui| {
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                    ui.label(text.as_str());
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("  OK  ").clicked() {
-                        out = DlgOut::Close;
-                    }
-                });
-            });
-            if key(ctx, Key::Enter) || key(ctx, Key::Escape) {
-                out = DlgOut::Close;
-            }
-            out
-        }
-        Dialog::Confirm { title, text, action } => {
-            let mut out = DlgOut::Keep;
-            modal_frame(ctx, "dlg_confirm", title, 460.0, |ui| {
-                ui.label(text.as_str());
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("  Yes  ").clicked() {
-                        out = DlgOut::Confirm(action.clone());
-                    }
-                    if ui.button("  No  ").clicked() {
-                        out = DlgOut::Close;
-                    }
-                });
-                ui.small("Enter / Y: yes     Esc / N: no");
-            });
-            if key(ctx, Key::Escape) || key(ctx, Key::N) {
-                out = DlgOut::Close;
-            } else if key(ctx, Key::Enter) || key(ctx, Key::Y) {
-                out = DlgOut::Confirm(action.clone());
-            }
-            out
-        }
-        Dialog::Input(d) => show_input(d, ctx),
-        Dialog::Chooser(c) => show_chooser(c, ctx),
-        Dialog::Find(f) => show_find(f, ctx),
-        Dialog::MultiRename(m) => show_multirename(m, ctx),
-        Dialog::Properties { title, lines } => {
-            let mut out = DlgOut::Keep;
-            modal_frame(ctx, "dlg_props", title, 520.0, |ui| {
-                egui::Grid::new("props_grid")
-                    .num_columns(2)
-                    .spacing([16.0, 4.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for (k, v) in lines.iter() {
-                            ui.label(RichText::new(k).strong());
-                            ui.add(egui::Label::new(v.as_str()).wrap());
-                            ui.end_row();
-                        }
-                    });
-                ui.add_space(8.0);
-                if ui.button("  OK  ").clicked() {
-                    out = DlgOut::Close;
-                }
-            });
-            if key(ctx, Key::Enter) || key(ctx, Key::Escape) {
-                out = DlgOut::Close;
-            }
-            out
-        }
-        Dialog::Options(s) => show_options(s, ctx),
-        Dialog::Help => show_help(ctx),
-    }
-}
-
-fn show_input(d: &mut InputDialog, ctx: &egui::Context) -> DlgOut {
-    let mut out = DlgOut::Keep;
-    let id = egui::Id::unique("dlg_input_text");
-    let title = d.title.clone();
-    modal_frame(ctx, "dlg_input", &title, 520.0, |ui| {
-        ui.label(d.label.as_str());
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut d.value)
-                .id(id)
-                .desired_width(f32::INFINITY),
-        );
-        if !d.focused {
-            d.focused = true;
-            resp.request_focus();
-            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
-                let n = d.value.chars().count();
-                let (a, b) = d.select.unwrap_or((0, n));
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(a.min(n)),
-                    egui::text::CCursor::new(b.min(n)),
-                )));
-                st.store(ui.ctx(), id);
-            }
-        }
-        if let Some((label, v)) = &mut d.check {
-            ui.checkbox(v, label.as_str());
-        }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("  OK  ").clicked() {
-                out = DlgOut::Input {
-                    kind: d.kind.clone(),
-                    value: d.value.clone(),
-                    check: d.check.as_ref().map(|c| c.1).unwrap_or(false),
-                };
-            }
-            if ui.button("Cancel").clicked() {
-                out = DlgOut::Close;
-            }
-        });
-    });
-    // Select the requested range once the state exists (first frame creates it).
-    if d.focused && d.select.is_some() {
-        if let Some(mut st) = egui::text_edit::TextEditState::load(ctx, id) {
-            let n = d.value.chars().count();
-            let (a, b) = d.select.take().unwrap();
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(a.min(n)),
-                egui::text::CCursor::new(b.min(n)),
-            )));
-            st.store(ctx, id);
-        }
-    }
-    if key(ctx, Key::Escape) {
-        out = DlgOut::Close;
-    } else if key(ctx, Key::Enter) {
-        out = DlgOut::Input {
-            kind: d.kind.clone(),
-            value: d.value.clone(),
-            check: d.check.as_ref().map(|c| c.1).unwrap_or(false),
-        };
-    }
-    out
-}
-
-fn show_chooser(c: &mut Chooser, ctx: &egui::Context) -> DlgOut {
-    let mut out = DlgOut::Keep;
-    let n = c.items.len();
-    // keyboard
-    let events = ctx.input(|i| i.events.clone());
-    for ev in events {
-        match ev {
-            egui::Event::Key { key, pressed: true, .. } => match key {
-                Key::ArrowDown if n > 0 => {
-                    c.selected = (c.selected + 1).min(n - 1);
-                    c.scroll_to = true;
-                }
-                Key::ArrowUp => {
-                    c.selected = c.selected.saturating_sub(1);
-                    c.scroll_to = true;
-                }
-                Key::Home => {
-                    c.selected = 0;
-                    c.scroll_to = true;
-                }
-                Key::End if n > 0 => {
-                    c.selected = n - 1;
-                    c.scroll_to = true;
-                }
-                Key::PageDown if n > 0 => {
-                    c.selected = (c.selected + 10).min(n - 1);
-                    c.scroll_to = true;
-                }
-                Key::PageUp => {
-                    c.selected = c.selected.saturating_sub(10);
-                    c.scroll_to = true;
-                }
-                Key::Enter => {
-                    if let Some(it) = c.items.get(c.selected) {
-                        out = DlgOut::Choose {
-                            kind: c.kind,
-                            side: c.side,
-                            value: it.value.clone(),
-                        };
-                    }
-                }
-                Key::Escape => out = DlgOut::Close,
-                Key::Delete => {
-                    if let Some(it) = c.items.get(c.selected) {
-                        if matches!(
-                            c.kind,
-                            ChooserKind::Hotlist | ChooserKind::History | ChooserKind::CmdHistory
-                        ) && matches!(it.value, ChooserValue::Path(_) | ChooserValue::Text(_))
-                        {
-                            let v = it.value.clone();
-                            c.items.remove(c.selected);
-                            if c.selected >= c.items.len() {
-                                c.selected = c.items.len().saturating_sub(1);
-                            }
-                            out = DlgOut::ChooserDelete { kind: c.kind, value: v };
-                        }
-                    }
-                }
-                _ => {}
+impl Dialog {
+    /// The text field that receives typed text.
+    pub fn field_mut(&mut self) -> Option<&mut TextField> {
+        match self {
+            Dialog::Input(d) if d.focus == 0 => Some(&mut d.value),
+            Dialog::Find(f) => match f.focus {
+                0 => Some(&mut f.masks),
+                1 => Some(&mut f.dir),
+                2 => Some(&mut f.text),
+                _ => None,
             },
-            egui::Event::Text(t) => {
-                let ch = t.chars().next().map(|c| c.to_ascii_lowercase());
-                if let Some(ch) = ch {
-                    if let Some(i) = c.items.iter().position(|it| it.key == Some(ch)) {
-                        out = DlgOut::Choose {
-                            kind: c.kind,
-                            side: c.side,
-                            value: c.items[i].value.clone(),
-                        };
+            Dialog::MultiRename(m) => {
+                let i = m.focus;
+                m.fields.get_mut(i)
+            }
+            Dialog::Options(o) => {
+                let i = o.focus;
+                o.fields.get_mut(i)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn field(&self) -> Option<&TextField> {
+        match self {
+            Dialog::Input(d) if d.focus == 0 => Some(&d.value),
+            Dialog::Find(f) => match f.focus {
+                0 => Some(&f.masks),
+                1 => Some(&f.dir),
+                2 => Some(&f.text),
+                _ => None,
+            },
+            Dialog::MultiRename(m) => m.fields.get(m.focus),
+            Dialog::Options(o) => o.fields.get(o.focus),
+            _ => None,
+        }
+    }
+
+    /// Index of the focused field (for the views).
+    pub fn focused_field(&self) -> Option<usize> {
+        match self {
+            Dialog::Input(d) => (d.focus == 0).then_some(0),
+            Dialog::Find(f) => (f.focus < 3).then_some(f.focus),
+            Dialog::MultiRename(m) => Some(m.focus),
+            Dialog::Options(o) => Some(o.focus),
+            _ => None,
+        }
+    }
+
+    /// The focused field's text changed.
+    pub fn edited(&mut self) {
+        if let Dialog::MultiRename(m) = self {
+            m.sync();
+        }
+    }
+
+    /// Background updates (Find Files results). Returns whether anything changed.
+    pub fn poll(&mut self) -> bool {
+        match self {
+            Dialog::Find(f) => f.poll(),
+            _ => false,
+        }
+    }
+
+    /// A key the focused text field did not use.
+    pub fn key(&mut self, kp: &KeyPress, notifier: &Notifier) -> DlgOut {
+        let k = kp.key;
+        match self {
+            Dialog::Message { .. } | Dialog::Properties { .. } => match k {
+                Key::Enter | Key::Escape => DlgOut::Close,
+                _ => DlgOut::Ignored,
+            },
+            Dialog::Help => match k {
+                Key::Enter | Key::Escape | Key::F1 => DlgOut::Close,
+                _ => DlgOut::Ignored,
+            },
+            Dialog::Confirm { action, .. } => match k {
+                Key::Escape | Key::N => DlgOut::Close,
+                Key::Enter | Key::Y => DlgOut::Confirm(action.clone()),
+                _ => DlgOut::Ignored,
+            },
+            Dialog::Input(d) => match k {
+                Key::Escape => DlgOut::Close,
+                Key::Enter => d.out(),
+                Key::Tab if d.check.is_some() => {
+                    d.focus = 1 - d.focus;
+                    DlgOut::Keep
+                }
+                Key::Space if d.focus == 1 => {
+                    if let Some(c) = d.check.as_mut() {
+                        c.1 = !c.1;
+                    }
+                    DlgOut::Keep
+                }
+                _ => DlgOut::Ignored,
+            },
+            Dialog::Chooser(c) => c.key(kp),
+            Dialog::Find(f) => f.key(kp, notifier),
+            Dialog::MultiRename(m) => match k {
+                Key::Escape => DlgOut::RenamedClose,
+                Key::Tab => {
+                    let n = m.fields.len();
+                    m.focus = if kp.mods.shift {
+                        (m.focus + n - 1) % n
+                    } else {
+                        (m.focus + 1) % n
+                    };
+                    DlgOut::Keep
+                }
+                _ => DlgOut::Ignored,
+            },
+            Dialog::Options(o) => match k {
+                Key::Escape => DlgOut::Close,
+                Key::Enter => DlgOut::OptionsSave(Box::new(o.settings())),
+                Key::Tab => {
+                    o.focus = if kp.mods.shift {
+                        (o.focus + 2) % 3
+                    } else {
+                        (o.focus + 1) % 3
+                    };
+                    DlgOut::Keep
+                }
+                _ => DlgOut::Ignored,
+            },
+        }
+    }
+
+    /// A mouse action in the dialog's view.
+    pub fn msg(&mut self, m: DlgMsg, notifier: &Notifier) -> DlgOut {
+        if let DlgMsg::FieldClick { field, at, extend } = m {
+            self.focus_field(field);
+            if let Some(f) = self.field_mut() {
+                f.click(at, extend);
+            }
+            return DlgOut::Keep;
+        }
+        match self {
+            Dialog::Message { .. } | Dialog::Properties { .. } | Dialog::Help => match m {
+                DlgMsg::Ok | DlgMsg::Cancel => DlgOut::Close,
+                _ => DlgOut::Keep,
+            },
+            Dialog::Confirm { action, .. } => match m {
+                DlgMsg::Ok => DlgOut::Confirm(action.clone()),
+                DlgMsg::Cancel => DlgOut::Close,
+                _ => DlgOut::Keep,
+            },
+            Dialog::Input(d) => match m {
+                DlgMsg::Ok => d.out(),
+                DlgMsg::Cancel => DlgOut::Close,
+                DlgMsg::Toggle(_) => {
+                    if let Some(c) = d.check.as_mut() {
+                        c.1 = !c.1;
+                    }
+                    DlgOut::Keep
+                }
+                _ => DlgOut::Keep,
+            },
+            Dialog::Chooser(c) => match m {
+                DlgMsg::Row(i, _) => c.choose(i),
+                DlgMsg::Cancel => DlgOut::Close,
+                _ => DlgOut::Keep,
+            },
+            Dialog::Find(f) => match m {
+                DlgMsg::Toggle(0) => {
+                    f.subdirs = !f.subdirs;
+                    DlgOut::Keep
+                }
+                DlgMsg::Toggle(_) => {
+                    f.case = !f.case;
+                    DlgOut::Keep
+                }
+                DlgMsg::FindStart => {
+                    f.start(notifier);
+                    DlgOut::Keep
+                }
+                DlgMsg::FindStop => {
+                    f.stop();
+                    DlgOut::Keep
+                }
+                DlgMsg::Row(i, double) => {
+                    f.select(i);
+                    f.focus = 3;
+                    match (double, f.results.get(i)) {
+                        (true, Some(p)) => DlgOut::FindGoTo(p.clone()),
+                        _ => DlgOut::Keep,
                     }
                 }
-            }
+                DlgMsg::FindGoTo => match f.results.get(f.selected) {
+                    Some(p) => DlgOut::FindGoTo(p.clone()),
+                    None => DlgOut::Keep,
+                },
+                DlgMsg::FindView => match f.results.get(f.selected) {
+                    Some(p) => DlgOut::FindView(p.clone()),
+                    None => DlgOut::Keep,
+                },
+                DlgMsg::FindFeed if !f.results.is_empty() && !f.running => f.feed(),
+                DlgMsg::Cancel => DlgOut::Close,
+                _ => DlgOut::Keep,
+            },
+            Dialog::MultiRename(d) => match m {
+                DlgMsg::Toggle(_) => {
+                    d.mr.regex = !d.mr.regex;
+                    d.sync();
+                    DlgOut::Keep
+                }
+                DlgMsg::MrtCase(pos) => DlgOut::Popup(PopupKind::MrtCase, pos),
+                DlgMsg::MrtStart => {
+                    d.sync();
+                    d.mr.execute();
+                    DlgOut::Keep
+                }
+                DlgMsg::MrtUndo => {
+                    d.mr.undo_last();
+                    DlgOut::Keep
+                }
+                DlgMsg::Cancel => DlgOut::RenamedClose,
+                _ => DlgOut::Keep,
+            },
+            Dialog::Options(o) => match m {
+                DlgMsg::Ok => DlgOut::OptionsSave(Box::new(o.settings())),
+                DlgMsg::Cancel => DlgOut::Close,
+                DlgMsg::Toggle(i) => {
+                    o.toggle(i);
+                    DlgOut::Keep
+                }
+                DlgMsg::QuickLetters(v) => {
+                    o.s.quick_search_letters = v;
+                    DlgOut::Keep
+                }
+                DlgMsg::Step(0, d) => {
+                    o.s.font_size = (o.s.font_size + d as f32).clamp(9.0, 24.0);
+                    DlgOut::Keep
+                }
+                DlgMsg::Step(_, d) => {
+                    o.s.viewer_font_size = (o.s.viewer_font_size + d as f32).clamp(8.0, 40.0);
+                    DlgOut::Keep
+                }
+                DlgMsg::Defaults => {
+                    **o = OptionsDialog::new(Settings::default());
+                    DlgOut::Keep
+                }
+                _ => DlgOut::Keep,
+            },
+        }
+    }
+
+    fn focus_field(&mut self, i: usize) {
+        match self {
+            Dialog::Input(d) => d.focus = 0,
+            Dialog::Find(f) => f.focus = i.min(2),
+            Dialog::MultiRename(m) => m.focus = i.min(m.fields.len() - 1),
+            Dialog::Options(o) => o.focus = i.min(o.fields.len() - 1),
             _ => {}
         }
     }
-    let title = c.title.clone();
-    modal_frame(ctx, "dlg_chooser", &title, 460.0, |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(380.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (i, it) in c.items.iter().enumerate() {
-                    let text = if it.detail.is_empty() {
-                        RichText::new(&it.label)
-                    } else {
-                        RichText::new(format!("{}    {}", it.label, it.detail))
-                    };
-                    let r = ui.add(
-                        egui::Button::selectable(i == c.selected, text).min_size(egui::vec2(ui.available_width(), 0.0)),
-                    );
-                    if i == c.selected && c.scroll_to {
-                        r.scroll_to_me(None);
-                    }
-                    if r.clicked() {
-                        out = DlgOut::Choose {
-                            kind: c.kind,
-                            side: c.side,
-                            value: it.value.clone(),
-                        };
-                    }
-                }
-                if c.items.is_empty() {
-                    ui.label("(empty)");
-                }
-            });
-        c.scroll_to = false;
-        ui.add_space(4.0);
-        ui.small(match c.kind {
-            ChooserKind::Drive => "Enter / letter: choose drive    Esc: cancel",
-            _ => "Enter: choose    Del: remove entry    Esc: cancel",
-        });
-    });
-    out
-}
-
-fn show_find(f: &mut FindDialog, ctx: &egui::Context) -> DlgOut {
-    let mut out = DlgOut::Keep;
-    // Pull new results from the worker
-    let mut running = false;
-    let mut status = String::new();
-    if let Some(job) = &f.job {
-        let g = job.shared.lock().unwrap();
-        if g.results.len() > f.results.len() {
-            f.results.extend_from_slice(&g.results[f.results.len()..]);
-        }
-        running = !g.done;
-        status = if running {
-            format!("Searching: {}", g.current)
-        } else {
-            format!(
-                "Search finished: {} file(s) found, {} folder(s) searched",
-                f.results.len(),
-                g.scanned_dirs
-            )
-        };
-    }
-    if running {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    }
-
-    let ids = [
-        egui::Id::unique("find_masks"),
-        egui::Id::unique("find_dir"),
-        egui::Id::unique("find_text"),
-    ];
-    let text_focused = ctx.memory(|m| m.focused()).map(|id| ids.contains(&id)).unwrap_or(false);
-    let mut start = false;
-
-    let n = f.results.len();
-    let events = ctx.input(|i| i.events.clone());
-    for ev in events {
-        if let egui::Event::Key {
-            key,
-            pressed: true,
-            modifiers,
-            ..
-        } = ev
-        {
-            match key {
-                Key::ArrowDown if n > 0 => f.selected = (f.selected + 1).min(n - 1),
-                Key::ArrowUp => f.selected = f.selected.saturating_sub(1),
-                Key::PageDown if n > 0 => f.selected = (f.selected + 15).min(n - 1),
-                Key::PageUp => f.selected = f.selected.saturating_sub(15),
-                Key::Enter => {
-                    if text_focused || n == 0 {
-                        start = true;
-                    } else if let Some(p) = f.results.get(f.selected) {
-                        out = DlgOut::FindGoTo(p.clone());
-                    }
-                }
-                Key::F3 => {
-                    if let Some(p) = f.results.get(f.selected) {
-                        out = DlgOut::FindView(p.clone());
-                    }
-                }
-                Key::Escape => {
-                    if running {
-                        if let Some(j) = &f.job {
-                            j.stop();
-                        }
-                    } else {
-                        out = DlgOut::Close;
-                    }
-                }
-                _ => {
-                    let _ = modifiers;
-                }
-            }
-        }
-    }
-
-    modal_frame(ctx, "dlg_find", "Find Files", 640.0, |ui| {
-        egui::Grid::new("find_grid")
-            .num_columns(2)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Search for:");
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut f.masks)
-                        .id(ids[0])
-                        .desired_width(f32::INFINITY)
-                        .hint_text("*.txt *.doc | *.bak"),
-                );
-                if !f.focused {
-                    f.focused = true;
-                    r.request_focus();
-                }
-                ui.end_row();
-                ui.label("Search in:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut f.dir)
-                        .id(ids[1])
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-                ui.label("Find text:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut f.text)
-                        .id(ids[2])
-                        .desired_width(f32::INFINITY)
-                        .hint_text("(optional) text contained in files"),
-                );
-                ui.end_row();
-            });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut f.subdirs, "Search subdirectories");
-            ui.checkbox(&mut f.case, "Case sensitive");
-        });
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!running, egui::Button::new("Start search")).clicked() {
-                start = true;
-            }
-            if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
-                if let Some(j) = &f.job {
-                    j.stop();
-                }
-            }
-            if ui.add_enabled(n > 0, egui::Button::new("Go to file")).clicked() {
-                if let Some(p) = f.results.get(f.selected) {
-                    out = DlgOut::FindGoTo(p.clone());
-                }
-            }
-            if ui.add_enabled(n > 0, egui::Button::new("View (F3)")).clicked() {
-                if let Some(p) = f.results.get(f.selected) {
-                    out = DlgOut::FindView(p.clone());
-                }
-            }
-            if ui
-                .add_enabled(n > 0 && !running, egui::Button::new("Feed to listbox"))
-                .clicked()
-            {
-                out = DlgOut::FindFeed {
-                    base: PathBuf::from(&f.dir),
-                    items: f.results.clone(),
-                    masks: f.masks.clone(),
-                };
-            }
-            if ui.button("Close").clicked() {
-                out = DlgOut::Close;
-            }
-        });
-        if let Some(e) = &f.error {
-            ui.colored_label(egui::Color32::RED, e);
-        }
-        ui.separator();
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        let base = PathBuf::from(&f.dir);
-        egui::ScrollArea::vertical()
-            .id_salt("find_results")
-            .max_height(300.0)
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, n, |ui, range| {
-                for i in range {
-                    let p = &f.results[i];
-                    let disp = p
-                        .strip_prefix(&base)
-                        .map(|r| r.to_string_lossy().into_owned())
-                        .unwrap_or_else(|_| p.to_string_lossy().into_owned());
-                    let r = ui.add(
-                        egui::Button::selectable(i == f.selected, disp).min_size(egui::vec2(ui.available_width(), 0.0)),
-                    );
-                    if r.clicked() {
-                        f.selected = i;
-                    }
-                    if r.double_clicked() {
-                        out = DlgOut::FindGoTo(p.clone());
-                    }
-                }
-            });
-        ui.small(if status.is_empty() {
-            "Enter: start search / go to file    F3: view    Esc: close".to_string()
-        } else {
-            status.clone()
-        });
-    });
-
-    if start {
-        f.results.clear();
-        f.selected = 0;
-        f.error = None;
-        let dir = PathBuf::from(f.dir.trim());
-        if !dir.is_dir() {
-            f.error = Some(format!("Not a directory: {}", dir.display()));
-        } else {
-            let params = FindParams {
-                start: dir,
-                masks: f.masks.clone(),
-                text: f.text.clone(),
-                case_sensitive: f.case,
-                subdirs: f.subdirs,
-                find_dirs: true,
-            };
-            match search::start(params, ctx.clone()) {
-                Ok(j) => f.job = Some(j),
-                Err(e) => f.error = Some(e),
-            }
-            ctx.memory_mut(|m| {
-                for id in ids {
-                    m.surrender_focus(id);
-                }
-            });
-        }
-    }
-    out
-}
-
-fn show_multirename(m: &mut MultiRename, ctx: &egui::Context) -> DlgOut {
-    let mut out = DlgOut::Keep;
-    modal_frame(ctx, "dlg_mrt", "Multi-Rename Tool", 760.0, |ui| {
-        let mut changed = false;
-        ui.columns(2, |cols| {
-            egui::Grid::new("mrt_grid1").num_columns(2).spacing([8.0, 6.0]).show(&mut cols[0], |ui| {
-                ui.label("Rename mask:");
-                changed |= ui.text_edit_singleline(&mut m.mask).changed();
-                ui.end_row();
-                ui.label("Extension:");
-                changed |= ui.text_edit_singleline(&mut m.ext_mask).changed();
-                ui.end_row();
-                ui.label("");
-                ui.small("[N] name  [N2-5] range  [E] ext  [C] counter\n[P] parent  [Y][M][D] [h][m][s] date/time\n[U] [L] [F] case of following text");
-                ui.end_row();
-            });
-            egui::Grid::new("mrt_grid2").num_columns(2).spacing([8.0, 6.0]).show(&mut cols[1], |ui| {
-                ui.label("Search for:");
-                changed |= ui.text_edit_singleline(&mut m.search).changed();
-                ui.end_row();
-                ui.label("Replace with:");
-                changed |= ui.text_edit_singleline(&mut m.replace).changed();
-                ui.end_row();
-                ui.label("");
-                changed |= ui.checkbox(&mut m.regex, "Regular expressions").changed();
-                ui.end_row();
-                ui.label("Case:");
-                egui::ComboBox::from_id_salt("mrt_case").selected_text(m.case.label()).show_ui(ui, |ui| {
-                    for c in CaseMode::ALL {
-                        changed |= ui.selectable_value(&mut m.case, c, c.label()).changed();
-                    }
-                });
-                ui.end_row();
-                ui.label("Counter:");
-                ui.horizontal(|ui| {
-                    ui.label("start");
-                    changed |= ui.add(egui::DragValue::new(&mut m.counter_start)).changed();
-                    ui.label("step");
-                    changed |= ui.add(egui::DragValue::new(&mut m.counter_step)).changed();
-                    ui.label("digits");
-                    changed |= ui.add(egui::DragValue::new(&mut m.counter_digits).range(1..=10)).changed();
-                });
-                ui.end_row();
-            });
-        });
-        if changed {
-            m.mark_dirty();
-        }
-        m.update_preview();
-        if let Some(e) = &m.error {
-            ui.colored_label(egui::Color32::RED, e);
-        }
-        ui.separator();
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-        egui::ScrollArea::vertical()
-            .id_salt("mrt_preview")
-            .max_height(320.0)
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, m.preview.len(), |ui, range| {
-                egui::Grid::new("mrt_preview_grid")
-                    .num_columns(2)
-                    .striped(true)
-                    .min_col_width(340.0)
-                    .show(ui, |ui| {
-                        for i in range {
-                            let (o, n) = &m.preview[i];
-                            ui.label(o.as_str());
-                            if o != n {
-                                ui.label(RichText::new(n.as_str()).strong());
-                            } else {
-                                ui.label(n.as_str());
-                            }
-                            ui.end_row();
-                        }
-                    });
-            });
-        if let Some(msg) = &m.message {
-            ui.label(msg.as_str());
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Start!").clicked() {
-                m.execute();
-            }
-            if ui.add_enabled(!m.undo.is_empty(), egui::Button::new("Undo")).clicked() {
-                m.undo_last();
-            }
-            if ui.button("Close").clicked() {
-                out = DlgOut::RenamedClose;
-            }
-        });
-    });
-    if key(ctx, Key::Escape) {
-        out = DlgOut::RenamedClose;
-    }
-    out
-}
-
-fn show_options(s: &mut Settings, ctx: &egui::Context) -> DlgOut {
-    let mut out = DlgOut::Keep;
-    modal_frame(ctx, "dlg_options", "Options", 600.0, |ui| {
-        egui::Grid::new("opt_grid")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Display:");
-                ui.vertical(|ui| {
-                    ui.checkbox(&mut s.show_hidden, "Show hidden / system files");
-                    ui.checkbox(&mut s.dark_mode, "Dark mode");
-                    ui.checkbox(&mut s.dynamic_sizes, "Show file sizes as k / M / G");
-                    ui.checkbox(&mut s.show_drive_buttons, "Show drive button bars");
-                    ui.checkbox(&mut s.show_command_line, "Show command line");
-                    ui.checkbox(&mut s.show_function_keys, "Show function key buttons");
-                });
-                ui.end_row();
-                ui.label("Font size:");
-                ui.add(egui::Slider::new(&mut s.font_size, 9.0..=24.0).step_by(1.0));
-                ui.end_row();
-                ui.label("Date format:");
-                ui.add(egui::TextEdit::singleline(&mut s.date_format).hint_text("%d.%m.%Y %H:%M"));
-                ui.end_row();
-                ui.label("Quick search:");
-                ui.vertical(|ui| {
-                    ui.radio_value(
-                        &mut s.quick_search_letters,
-                        false,
-                        "Alt+letters (letters go to the command line)",
-                    );
-                    ui.radio_value(&mut s.quick_search_letters, true, "Letters only");
-                });
-                ui.end_row();
-                ui.label("Selection:");
-                ui.checkbox(&mut s.select_dirs_with_files, "Num + / Num * also select directories");
-                ui.end_row();
-                ui.label("Delete:");
-                ui.vertical(|ui| {
-                    ui.checkbox(
-                        &mut s.delete_to_trash,
-                        "F8 / Del moves to trash (Shift+F8 deletes permanently)",
-                    );
-                    ui.checkbox(&mut s.confirm_delete, "Confirm before deleting");
-                });
-                ui.end_row();
-                ui.label("Editor (F4):");
-                ui.vertical(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut s.editor).desired_width(360.0));
-                    ui.checkbox(&mut s.editor_in_terminal, "Run editor in a terminal (vim, nano, ...)");
-                });
-                ui.end_row();
-                ui.label("Terminal:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut s.terminal)
-                        .desired_width(360.0)
-                        .hint_text("auto-detect"),
-                );
-                ui.end_row();
-                ui.label("Lister:");
-                ui.horizontal(|ui| {
-                    ui.label("font size");
-                    ui.add(egui::DragValue::new(&mut s.viewer_font_size).range(8.0..=40.0));
-                    ui.checkbox(&mut s.viewer_wrap, "Wrap lines");
-                });
-                ui.end_row();
-            });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("  OK  ").clicked() {
-                out = DlgOut::OptionsSave(Box::new(s.clone()));
-            }
-            if ui.button("Cancel").clicked() {
-                out = DlgOut::Close;
-            }
-            if ui.button("Defaults").clicked() {
-                *s = Settings::default();
-            }
-        });
-    });
-    if key(ctx, Key::Escape) {
-        out = DlgOut::Close;
-    }
-    out
 }
 
 pub const HELP: &[(&str, &[(&str, &str)])] = &[
@@ -931,8 +889,11 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
             ),
             ("Shift+Up / Down / PgUp / PgDn / Home / End", "Select while moving"),
             ("Num +  /  Num -", "Select / unselect group by mask"),
-            ("Num *", "Invert selection"),
-            ("Num /  (menu)", "Restore previous selection"),
+            (
+                "Num *  /  Ctrl+Num *",
+                "Invert selection (files / files and directories)",
+            ),
+            ("Num /", "Restore previous selection"),
             ("Ctrl+A / Ctrl+Num +", "Select all"),
             ("Ctrl+Num -", "Unselect all"),
             (
@@ -987,37 +948,6 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn show_help(ctx: &egui::Context) -> DlgOut {
-    let mut out = DlgOut::Keep;
-    modal_frame(ctx, "dlg_help", "Keyboard shortcuts", 720.0, |ui| {
-        egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
-            for (section, items) in HELP {
-                ui.add_space(4.0);
-                ui.label(RichText::new(*section).strong().size(15.0));
-                egui::Grid::new(*section)
-                    .num_columns(2)
-                    .spacing([16.0, 3.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for (k, d) in *items {
-                            ui.monospace(*k);
-                            ui.label(*d);
-                            ui.end_row();
-                        }
-                    });
-            }
-        });
-        ui.add_space(6.0);
-        if ui.button("  OK  ").clicked() {
-            out = DlgOut::Close;
-        }
-    });
-    if key(ctx, Key::Escape) || key(ctx, Key::Enter) || key(ctx, Key::F1) {
-        out = DlgOut::Close;
-    }
-    out
-}
-
 pub fn drive_items(drives: &[crate::drives::Drive]) -> Vec<ChooserItem> {
     drives
         .iter()
@@ -1049,4 +979,100 @@ pub fn drive_items(drives: &[crate::drives::Drive]) -> Vec<ChooserItem> {
             key: if cfg!(windows) { d.label.chars().next() } else { None },
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::Modifiers;
+
+    fn kp(key: Key) -> KeyPress {
+        KeyPress {
+            key,
+            mods: Modifiers::NONE,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn input_dialog_selects_the_requested_range() {
+        let d = InputDialog::new("t", "l", "name.txt".into(), InputKind::Mkdir).with_select(0, 4);
+        assert_eq!(d.value.selected_text(), "name");
+        let d = InputDialog::new("t", "l", "abc".into(), InputKind::Mkdir);
+        assert_eq!(d.value.selected_text(), "abc");
+    }
+
+    #[test]
+    fn input_dialog_tab_reaches_the_check_box() {
+        let mut d = Dialog::Input(InputDialog::new("t", "l", "x".into(), InputKind::Mkdir).with_check("c", false));
+        let n = Notifier::noop();
+        assert!(d.field_mut().is_some());
+        d.key(&kp(Key::Tab), &n);
+        assert!(d.field_mut().is_none(), "the check box has the focus");
+        d.key(&kp(Key::Space), &n);
+        match &d {
+            Dialog::Input(i) => assert_eq!(i.check.as_ref().map(|c| c.1), Some(true)),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn chooser_accelerators_and_deletion() {
+        let item = |l: &str, key| ChooserItem {
+            label: l.into(),
+            detail: String::new(),
+            value: ChooserValue::Text(l.into()),
+            key,
+        };
+        let mut c = Chooser::new(
+            "t",
+            vec![item("one", Some('1')), item("two", Some('2'))],
+            0,
+            ChooserKind::CmdHistory,
+            0,
+        );
+        let typed = KeyPress {
+            key: Key::Num2,
+            mods: Modifiers::NONE,
+            text: Some("2".into()),
+        };
+        assert!(matches!(c.key(&typed), DlgOut::Choose { value: ChooserValue::Text(t), .. } if t == "two"));
+        assert!(matches!(c.key(&kp(Key::Delete)), DlgOut::ChooserDelete { .. }));
+        assert_eq!(c.items.len(), 1);
+        assert!(matches!(c.key(&kp(Key::Escape)), DlgOut::Close));
+    }
+
+    #[test]
+    fn options_dialog_returns_edited_settings() {
+        let mut d = Dialog::Options(Box::new(OptionsDialog::new(Settings::default())));
+        let n = Notifier::noop();
+        d.msg(DlgMsg::Toggle(1), &n);
+        d.msg(DlgMsg::Step(0, 3), &n);
+        d.field_mut().unwrap().set("%Y");
+        match d.key(&kp(Key::Enter), &n) {
+            DlgOut::OptionsSave(s) => {
+                assert!(s.dark_mode);
+                assert_eq!(s.font_size, Settings::default().font_size + 3.0);
+                assert_eq!(s.date_format, "%Y");
+            }
+            _ => panic!("Enter saves the options"),
+        }
+    }
+
+    #[test]
+    fn multi_rename_fields_update_the_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, "x").unwrap();
+        let mut d = Dialog::MultiRename(Box::new(MrtDialog::new(MultiRename::new(
+            dir.path().to_path_buf(),
+            vec![f],
+        ))));
+        d.field_mut().unwrap().set("[N]_[C]");
+        d.edited();
+        match &d {
+            Dialog::MultiRename(m) => assert_eq!(m.mr.preview[0].1, "a_1.txt"),
+            _ => unreachable!(),
+        }
+    }
 }

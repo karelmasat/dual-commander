@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use dual_commander::multirename::{CaseMode, MultiRename};
+use dual_commander::notify::Notifier;
 use dual_commander::search::{self, FindParams};
-use eframe::egui;
 use std::path::{Path, PathBuf};
 
 fn find(start: &Path, masks: &str, text: &str, case: bool, subdirs: bool) -> Vec<String> {
@@ -18,7 +18,7 @@ fn find(start: &Path, masks: &str, text: &str, case: bool, subdirs: bool) -> Vec
             subdirs,
             find_dirs: true,
         },
-        egui::Context::default(),
+        Notifier::noop(),
     )
     .unwrap();
     wait_until(20, "search to finish", || job.shared.lock().unwrap().done);
@@ -118,7 +118,7 @@ fn find_can_be_stopped() {
             subdirs: true,
             find_dirs: true,
         },
-        egui::Context::default(),
+        Notifier::noop(),
     )
     .unwrap();
     job.stop();

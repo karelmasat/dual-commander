@@ -1,6 +1,7 @@
 //! Find files (Alt+F7): name masks, optional text inside files, runs on a
 //! background thread and streams results to the dialog.
 
+use crate::notify::Notifier;
 use crate::util;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ pub struct FindParams {
     pub find_dirs: bool,
 }
 
-pub fn start(params: FindParams, ctx: eframe::egui::Context) -> Result<FindJob, String> {
+pub fn start(params: FindParams, notifier: Notifier) -> Result<FindJob, String> {
     let re = if params.text.is_empty() {
         None
     } else {
@@ -59,9 +60,9 @@ pub fn start(params: FindParams, ctx: eframe::egui::Context) -> Result<FindJob, 
     std::thread::Builder::new()
         .name("find-files".into())
         .spawn(move || {
-            run(&params, re.as_ref(), &sh, &ca, &ctx);
+            run(&params, re.as_ref(), &sh, &ca, &notifier);
             sh.lock().unwrap().done = true;
-            ctx.request_repaint();
+            notifier.notify();
         })
         .map_err(|e| e.to_string())?;
     Ok(FindJob { shared, cancel })
@@ -72,7 +73,7 @@ fn run(
     re: Option<&regex::bytes::Regex>,
     sh: &Arc<Mutex<FindShared>>,
     cancel: &AtomicBool,
-    ctx: &eframe::egui::Context,
+    notifier: &Notifier,
 ) {
     let masks = if p.masks.trim().is_empty() {
         "*".to_string()
@@ -129,7 +130,7 @@ fn run(
             g.current = dir.to_string_lossy().into_owned();
             g.scanned_dirs += 1;
             drop(g);
-            ctx.request_repaint();
+            notifier.notify();
         } else {
             sh.lock().unwrap().scanned_dirs += 1;
         }

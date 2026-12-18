@@ -1,6 +1,7 @@
 //! Background file operations (copy, move, delete, pack, unpack) with progress
 //! reporting, cancellation and interactive questions (overwrite? error?).
 
+use crate::notify::Notifier;
 use crate::util;
 use std::fs;
 use std::io::{Read, Write};
@@ -108,7 +109,7 @@ pub struct OpHandle {
     pub source_side: usize,
 }
 
-pub fn start(id: u64, req: OpRequest, source_side: usize, ctx: eframe::egui::Context) -> OpHandle {
+pub fn start(id: u64, req: OpRequest, source_side: usize, notifier: Notifier) -> OpHandle {
     let title = match &req.kind {
         OpKind::Copy => "Copy",
         OpKind::Move => "Move",
@@ -131,7 +132,7 @@ pub fn start(id: u64, req: OpRequest, source_side: usize, ctx: eframe::egui::Con
         p: progress.clone(),
         cancel: cancel.clone(),
         rx,
-        ctx,
+        notifier,
         overwrite: OverwriteMode::Ask,
         skip_errors: false,
         last_repaint: Instant::now(),
@@ -145,7 +146,7 @@ pub fn start(id: u64, req: OpRequest, source_side: usize, ctx: eframe::egui::Con
                 p.finished = true;
                 p.cancelled = w.cancelled();
             }
-            w.ctx.request_repaint();
+            w.notifier.notify();
         })
         .expect("spawn worker thread");
     OpHandle {
@@ -181,7 +182,7 @@ struct Worker {
     p: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
     rx: Receiver<Answer>,
-    ctx: eframe::egui::Context,
+    notifier: Notifier,
     overwrite: OverwriteMode,
     skip_errors: bool,
     last_repaint: Instant,
@@ -195,13 +196,13 @@ impl Worker {
     fn repaint(&mut self) {
         if self.last_repaint.elapsed().as_millis() > 40 {
             self.last_repaint = Instant::now();
-            self.ctx.request_repaint();
+            self.notifier.notify();
         }
     }
 
     fn ask(&mut self, q: Question) -> Answer {
         self.p.lock().unwrap().question = Some(q);
-        self.ctx.request_repaint();
+        self.notifier.notify();
         let a = self.rx.recv().unwrap_or(Answer::Cancel);
         self.p.lock().unwrap().question = None;
         if a == Answer::Cancel {

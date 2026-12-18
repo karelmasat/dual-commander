@@ -1,16 +1,23 @@
 //! End-to-end tests of the Total Commander keyboard behaviour.
 //!
-//! The real `App` runs headlessly: every test frame goes through the same path as
-//! in the application (`raw_input_hook` -> `App::hook_input`, then `App::frame_ui`
-//! inside `egui::Context::run_ui`), so key routing, dialogs, the command line and
-//! background operations are all exercised.
+//! The real `App` runs in a headless GPUI test window (`TestAppContext`). Keys
+//! go through GPUI's own dispatch (`Window::dispatch_keystroke`): the key-down
+//! handler (`App::on_key`) first, then, for keys it did not use, the typed text
+//! through the input handler the window registers while painting. Mouse events
+//! are real window events hit-testing the painted frame. So key routing, text
+//! input, dialogs, the command line and background operations are all exercised.
 
 use super::*;
 use crate::config::TabState;
-use crate::dialogs::InputDialog;
+use crate::dialogs::{InputDialog, OptionsDialog};
+use crate::lister::ListerView;
 use crate::menu::{Menu, MenuItem};
-use eframe::egui::{FontId, PointerButton, Pos2, RawInput};
+use gpui::{
+    point, px, size, ClipboardItem, Entity, ExternalPaths, FileDropEvent, MouseButton, TestAppContext,
+    VisualTestContext, WindowHandle,
+};
 use std::fs;
+use std::ops::Deref;
 use std::time::{Duration, Instant};
 
 const NONE: Modifiers = Modifiers::NONE;
@@ -35,11 +42,25 @@ fn alt_shift() -> Modifiers {
 }
 
 struct H {
-    app: App,
-    ctx: egui::Context,
+    cx: VisualTestContext,
+    view: Entity<App>,
+    window: WindowHandle<App>,
     _tmp: tempfile::TempDir,
     left: PathBuf,
     right: PathBuf,
+}
+
+/// Read access to the app between events (`h.app().active`).
+struct AppGuard<'a> {
+    r: gpui::AppRef<'a>,
+    e: &'a Entity<App>,
+}
+
+impl Deref for AppGuard<'_> {
+    type Target = App;
+    fn deref(&self) -> &App {
+        self.e.read(&self.r)
+    }
 }
 
 /// Left panel: alpha.txt (5 B), beta.txt, gamma.rs, docs/readme.md (6 B). Right panel: empty.
@@ -69,75 +90,95 @@ fn harness() -> H {
     }];
     // Never touch the user's real trash from tests.
     st.settings.delete_to_trash = false;
-    let ctx = egui::Context::default();
-    let app = App::with_state(ctx.clone(), st, &[]);
+    let mut tcx = TestAppContext::single();
+    let window = tcx.open_window(size(px(1280.0), px(800.0)), move |window, cx| {
+        let mut app = App::with_state(st, &[], Notifier::noop());
+        app.attach(window, cx);
+        app
+    });
+    let view = window.root(&mut tcx).unwrap();
+    let cx = VisualTestContext::from_window(window.into(), &tcx);
     let mut h = H {
-        app,
-        ctx,
+        cx,
+        view,
+        window,
         _tmp: tmp,
         left,
         right,
     };
-    h.frame(vec![]);
-    h.frame(vec![]);
+    h.frame();
+    h.frame();
     h
 }
 
 impl H {
-    fn run(&mut self, mut raw: RawInput) {
-        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0)));
-        self.app.hook_input(&mut raw);
-        let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| app.frame_ui(ui));
-        // No renderer here: drop the texture uploads explicitly (egui asserts otherwise).
-        out.textures_delta.clear();
-    }
-
-    fn frame_with(&mut self, events: Vec<Event>, modifiers: Modifiers) {
-        let mut all = vec![Event::ModifiersChanged(modifiers)];
-        all.extend(events);
-        self.run(RawInput {
-            events: all,
-            ..Default::default()
-        });
-    }
-
-    fn frame(&mut self, events: Vec<Event>) {
-        self.frame_with(events, NONE);
-    }
-
-    /// Key press + optional text (as winit produces it) + release.
-    fn key_text(&mut self, key: Key, physical: Option<Key>, m: Modifiers, text: Option<&str>) {
-        let mut ev = vec![Event::Key {
-            key,
-            physical_key: physical,
-            pressed: true,
-            repeat: false,
-            modifiers: m,
-        }];
-        if let Some(t) = text {
-            ev.push(Event::Text(t.into()));
+    fn app(&self) -> AppGuard<'_> {
+        AppGuard {
+            r: self.cx.app.borrow(),
+            e: &self.view,
         }
-        ev.push(Event::Key {
-            key,
-            physical_key: physical,
-            pressed: false,
-            repeat: false,
-            modifiers: m,
+    }
+
+    /// Change the app directly (then redraw).
+    fn update<R>(&mut self, f: impl FnOnce(&mut App, &mut gpui::Context<App>) -> R) -> R {
+        let view = self.view.clone();
+        let r = self.cx.update(|_, cx| view.update(cx, f));
+        self.frame();
+        r
+    }
+
+    /// Let background results in and redraw (what the timer and notifier do).
+    fn frame(&mut self) {
+        let view = self.view.clone();
+        self.cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                app.poll();
+                cx.notify();
+            })
         });
-        self.frame_with(ev, m);
+        self.cx.run_until_parked();
+    }
+
+    /// Key press, with the text it types (as the platform reports it).
+    fn key_text(&mut self, key: Key, m: Modifiers, text: Option<&str>) {
+        let ks = crate::keys::keystroke(key, m, text);
+        self.cx.dispatch_keystroke(self.window.into(), ks);
+        self.frame();
     }
 
     fn press(&mut self, key: Key, m: Modifiers) {
-        self.key_text(key, Some(key), m, None);
+        self.key_text(key, m, None);
     }
 
+    /// A key press without the extra poll of `frame` (no timer tick happens in
+    /// between): what the window shows right after the key.
+    fn press_only(&mut self, key: Key, m: Modifiers) {
+        let ks = crate::keys::keystroke(key, m, None);
+        self.cx.dispatch_keystroke(self.window.into(), ks);
+        self.cx.run_until_parked();
+    }
+
+    /// Type text key by key (each key types its character).
     fn type_text(&mut self, s: &str) {
-        self.frame(vec![Event::Text(s.into())]);
+        for ch in s.chars() {
+            let name = if ch == ' ' {
+                "space".to_string()
+            } else {
+                ch.to_lowercase().to_string()
+            };
+            let mods = if ch.is_uppercase() { SHIFT } else { NONE };
+            let ks = gpui::Keystroke {
+                modifiers: mods.to_gpui(),
+                key: name,
+                key_char: Some(ch.to_string()),
+            };
+            self.cx.dispatch_keystroke(self.window.into(), ks);
+        }
+        self.frame();
     }
 
     fn names(&self, side: usize) -> Vec<String> {
-        self.app.panels[side]
+        self.app().panels[side]
             .tab()
             .entries
             .iter()
@@ -146,7 +187,7 @@ impl H {
     }
 
     fn selected(&self, side: usize) -> Vec<String> {
-        self.app.panels[side]
+        self.app().panels[side]
             .tab()
             .entries
             .iter()
@@ -156,7 +197,7 @@ impl H {
     }
 
     fn cursor_name(&self) -> String {
-        self.app
+        self.app()
             .tab()
             .cursor_entry()
             .map(|e| e.name.clone())
@@ -164,91 +205,118 @@ impl H {
     }
 
     fn dir(&self, side: usize) -> PathBuf {
-        self.app.panels[side].tab().loc.fs_dir()
+        self.app().panels[side].tab().loc.fs_dir()
+    }
+
+    fn cmd(&self) -> String {
+        self.app().cmd.clone()
+    }
+
+    fn has_dialog(&self) -> bool {
+        self.app().dialog.is_some()
     }
 
     /// Put the cursor of the active panel on `name`.
     fn goto(&mut self, name: &str) {
-        let t = self.app.tab_mut();
-        let i = t
-            .entries
-            .iter()
-            .position(|e| e.name == name)
-            .unwrap_or_else(|| panic!("{name} not listed"));
-        t.set_cursor(i);
-        self.frame(vec![]);
+        let name = name.to_string();
+        self.update(move |app, _| {
+            let t = app.tab_mut();
+            let i = t
+                .entries
+                .iter()
+                .position(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name} not listed"));
+            t.set_cursor(i);
+        });
     }
 
-    fn input(&mut self) -> &mut InputDialog {
-        match &mut self.app.dialog {
-            Some(Dialog::Input(d)) => d,
+    /// The open input dialog (a copy).
+    fn input(&self) -> InputDialog {
+        match &self.app().dialog {
+            Some(Dialog::Input(d)) => d.clone(),
             _ => panic!("expected an input dialog"),
         }
     }
 
     /// Replace the value of the open input dialog and confirm it with Enter.
     fn answer_input(&mut self, value: &str) {
-        self.input().value = value.to_string();
+        let value = value.to_string();
+        self.update(move |app, _| match &mut app.dialog {
+            Some(Dialog::Input(d)) => d.value.set(value),
+            _ => panic!("expected an input dialog"),
+        });
         self.press(Key::Enter, NONE);
     }
 
     fn wait(&mut self, what: &str, cond: impl Fn(&App) -> bool) {
         let start = Instant::now();
-        while !cond(&self.app) {
+        while !cond(&self.app()) {
             assert!(
                 start.elapsed() < Duration::from_secs(20),
                 "timed out waiting for {what}"
             );
             std::thread::sleep(Duration::from_millis(5));
-            self.frame(vec![]);
+            self.frame();
         }
     }
 
     fn wait_ops(&mut self) {
         self.wait("file operations", |a| a.ops.is_empty());
-        self.frame(vec![]);
+        self.frame();
     }
 
     fn row_h(&self) -> f32 {
-        let fs = self.app.settings.font_size;
-        self.ctx.fonts_mut(|f| f.row_height(&FontId::proportional(fs))) + 4.0
+        crate::widgets::row_height(self.app().settings.font_size)
     }
 
     /// Screen position of entry `i` in a panel (full view, unscrolled).
-    fn row_pos(&self, side: usize, i: usize) -> Pos2 {
-        let r = self.app.list_rects[side];
-        pos2(r.min.x + 60.0, r.min.y + (i as f32 + 0.5) * self.row_h())
+    fn row_pos(&self, side: usize, i: usize) -> Point<Pixels> {
+        let r = self.app().list_rects[side];
+        point(r.origin.x + px(60.0), r.origin.y + px((i as f32 + 0.5) * self.row_h()))
     }
 
-    fn click(&mut self, p: Pos2) {
-        self.frame(vec![Event::PointerMoved(p)]);
-        self.frame(vec![Event::PointerButton {
-            pos: p,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: NONE,
-        }]);
-        self.frame(vec![Event::PointerButton {
-            pos: p,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: NONE,
-        }]);
+    fn mouse_down(&mut self, p: Point<Pixels>, button: MouseButton) {
+        self.cx.simulate_mouse_move(p, None, gpui::Modifiers::default());
+        self.cx.simulate_mouse_down(p, button, gpui::Modifiers::default());
+        self.frame();
+    }
+
+    fn click(&mut self, p: Point<Pixels>) {
+        self.mouse_down(p, MouseButton::Left);
+        self.cx
+            .simulate_mouse_up(p, MouseButton::Left, gpui::Modifiers::default());
+        self.frame();
+    }
+
+    fn clipboard(&self) -> Option<String> {
+        self.cx.read_from_clipboard().and_then(|c| c.text())
+    }
+
+    /// Paths shown by the open Lister windows.
+    fn listers(&self) -> Vec<PathBuf> {
+        let r = self.cx.app.borrow();
+        let handles = self.view.read(&r).listers.clone();
+        handles
+            .iter()
+            .filter_map(|w| w.read(&r).ok().map(|v| v.viewer.path.clone()))
+            .collect()
+    }
+
+    fn lister_windows(&self) -> Vec<WindowHandle<ListerView>> {
+        self.app().listers.clone()
     }
 }
-
-use eframe::egui::pos2;
 
 // ------------------------------------------------------------------ navigation
 
 #[test]
 fn tab_switches_the_active_panel() {
     let mut h = harness();
-    assert_eq!(h.app.active, 0);
+    assert_eq!(h.app().active, 0);
     h.press(Key::Tab, NONE);
-    assert_eq!(h.app.active, 1);
+    assert_eq!(h.app().active, 1);
     h.press(Key::Tab, SHIFT);
-    assert_eq!(h.app.active, 0);
+    assert_eq!(h.app().active, 0);
 }
 
 #[test]
@@ -317,7 +385,7 @@ fn alt_left_right_walk_the_history() {
     h.press(Key::ArrowRight, ALT);
     assert_eq!(h.dir(0), h.left.join("docs"));
     h.press(Key::ArrowDown, ALT);
-    match &h.app.dialog {
+    match &h.app().dialog {
         Some(Dialog::Chooser(c)) => {
             assert_eq!(c.kind, ChooserKind::History);
             assert!(c.items.iter().any(|i| i.label.ends_with("docs")));
@@ -325,7 +393,7 @@ fn alt_left_right_walk_the_history() {
         _ => panic!("Alt+Down opens the directory history"),
     }
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
 }
 
 #[test]
@@ -358,11 +426,11 @@ fn ctrl_u_swaps_panels() {
 fn cd_on_the_command_line_changes_directory() {
     let mut h = harness();
     h.type_text("cd docs");
-    assert_eq!(h.app.cmd, "cd docs");
+    assert_eq!(h.cmd(), "cd docs");
     h.press(Key::Enter, NONE);
     assert_eq!(h.dir(0), h.left.join("docs"));
-    assert!(h.app.cmd.is_empty());
-    assert_eq!(h.app.cmd_history.first().map(String::as_str), Some("cd docs"));
+    assert!(h.cmd().is_empty());
+    assert_eq!(h.app().cmd_history.first().map(String::as_str), Some("cd docs"));
     h.type_text("cd ..");
     h.press(Key::Enter, NONE);
     assert_eq!(h.dir(0), h.left);
@@ -373,7 +441,7 @@ fn ctrl_d_hotlist_add_and_jump() {
     let mut h = harness();
     h.press(Key::D, CTRL);
     h.press(Key::Enter, NONE); // "+ Add current directory"
-    assert_eq!(h.app.hotlist, [h.left.clone()]);
+    assert_eq!(h.app().hotlist, [h.left.clone()]);
     h.goto("docs");
     h.press(Key::Enter, NONE);
     h.press(Key::D, CTRL);
@@ -382,10 +450,21 @@ fn ctrl_d_hotlist_add_and_jump() {
 }
 
 #[test]
+fn hotlist_numbers_choose_a_bookmark() {
+    let mut h = harness();
+    let right = h.right.clone();
+    h.update(move |a, _| a.hotlist.push(right));
+    h.press(Key::D, CTRL);
+    h.key_text(Key::Num1, NONE, Some("1"));
+    assert!(!h.has_dialog());
+    assert_eq!(h.dir(0), h.right);
+}
+
+#[test]
 fn alt_f1_opens_the_drive_list() {
     let mut h = harness();
     h.press(Key::F1, ALT);
-    match &h.app.dialog {
+    match &h.app().dialog {
         Some(Dialog::Chooser(c)) => {
             assert_eq!(c.kind, ChooserKind::Drive);
             assert_eq!(c.side, 0);
@@ -395,7 +474,7 @@ fn alt_f1_opens_the_drive_list() {
     }
     h.press(Key::Escape, NONE);
     h.press(Key::F2, ALT);
-    assert!(matches!(&h.app.dialog, Some(Dialog::Chooser(c)) if c.side == 1));
+    assert!(matches!(&h.app().dialog, Some(Dialog::Chooser(c)) if c.side == 1));
 }
 
 // ------------------------------------------------------------------ selection
@@ -416,9 +495,10 @@ fn insert_selects_and_moves_down() {
 fn space_selects_and_computes_directory_size() {
     let mut h = harness();
     h.goto("docs");
-    h.press(Key::Space, NONE);
+    h.key_text(Key::Space, NONE, Some(" "));
     assert_eq!(h.selected(0), ["docs"]);
     assert_eq!(h.cursor_name(), "alpha.txt");
+    assert!(h.cmd().is_empty(), "the space is not typed");
     h.wait("directory size", |a| {
         a.panels[0]
             .tab()
@@ -444,41 +524,61 @@ fn shift_arrows_select_while_moving() {
 #[test]
 fn numpad_plus_selects_a_group() {
     let mut h = harness();
-    h.key_text(Key::Plus, Some(Key::Plus), NONE, Some("+"));
+    h.key_text(Key::KpPlus, NONE, Some("+"));
     assert!(matches!(h.input().kind, InputKind::SelectGroup { select: true, .. }));
-    assert!(h.app.cmd.is_empty(), "the '+' must not reach the command line");
+    assert!(h.cmd().is_empty(), "the '+' must not reach the command line");
     h.answer_input("*.txt");
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
     assert_eq!(h.selected(0), ["alpha.txt", "beta.txt"]);
-    assert_eq!(h.app.last_select_mask, "*.txt");
+    assert_eq!(h.app().last_select_mask, "*.txt");
 }
 
 #[test]
 fn numpad_minus_unselects_a_group() {
     let mut h = harness();
     h.press(Key::A, CTRL);
-    h.key_text(Key::Minus, Some(Key::Minus), NONE, Some("-"));
+    h.key_text(Key::KpMinus, NONE, Some("-"));
     assert!(matches!(h.input().kind, InputKind::SelectGroup { select: false, .. }));
     h.answer_input("*.txt");
     assert_eq!(h.selected(0), ["docs", "gamma.rs"]);
 }
 
 #[test]
-fn main_keyboard_plus_goes_to_the_command_line() {
+fn main_keyboard_plus_minus_and_star_go_to_the_command_line() {
     let mut h = harness();
-    // '+' typed on the main keyboard: logical Plus, physical key '='.
-    h.key_text(Key::Plus, Some(Key::Equals), SHIFT, Some("+"));
-    assert!(h.app.dialog.is_none());
-    assert_eq!(h.app.cmd, "+");
+    // '+' typed on the main keyboard (Shift+= on a US layout).
+    h.key_text(Key::Plus, SHIFT, Some("+"));
+    h.key_text(Key::Minus, NONE, Some("-"));
+    h.key_text(Key::Star, SHIFT, Some("*"));
+    assert!(!h.has_dialog());
+    assert!(h.selected(0).is_empty());
+    assert_eq!(h.cmd(), "+-*");
 }
 
 #[test]
-fn star_inverts_the_selection() {
+fn numpad_star_inverts_the_selection() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::Insert, NONE);
-    h.type_text("*");
+    h.key_text(Key::KpMultiply, NONE, Some("*"));
     assert_eq!(h.selected(0), ["beta.txt", "gamma.rs"], "files only, like Num*");
+    assert!(h.cmd().is_empty());
+}
+
+#[test]
+fn numpad_slash_restores_the_selection() {
+    let mut h = harness();
+    h.goto("alpha.txt");
+    h.press(Key::Insert, NONE);
+    h.press(Key::Insert, NONE);
+    // A file operation saves the selection (and clears it when it finishes).
+    h.press(Key::F5, NONE);
+    h.press(Key::Enter, NONE);
+    h.wait_ops();
+    assert!(h.selected(0).is_empty());
+    h.key_text(Key::KpDivide, NONE, Some("/"));
+    assert_eq!(h.selected(0), ["alpha.txt", "beta.txt"]);
+    assert!(h.cmd().is_empty());
 }
 
 #[test]
@@ -486,9 +586,9 @@ fn ctrl_a_and_ctrl_minus_select_and_unselect_all() {
     let mut h = harness();
     h.press(Key::A, CTRL);
     assert_eq!(h.selected(0), ["docs", "alpha.txt", "beta.txt", "gamma.rs"]);
-    h.key_text(Key::Minus, Some(Key::Minus), CTRL, None);
+    h.key_text(Key::KpMinus, CTRL, None);
     assert!(h.selected(0).is_empty());
-    h.key_text(Key::Plus, Some(Key::Plus), CTRL, None);
+    h.key_text(Key::KpPlus, CTRL, None);
     assert_eq!(h.selected(0).len(), 4, "Ctrl+Num+ selects all");
 }
 
@@ -496,9 +596,9 @@ fn ctrl_a_and_ctrl_minus_select_and_unselect_all() {
 fn alt_plus_selects_the_same_extension() {
     let mut h = harness();
     h.goto("beta.txt");
-    h.key_text(Key::Plus, Some(Key::Plus), ALT, None);
+    h.key_text(Key::KpPlus, ALT, None);
     assert_eq!(h.selected(0), ["alpha.txt", "beta.txt"]);
-    h.key_text(Key::Minus, Some(Key::Minus), ALT, None);
+    h.key_text(Key::KpMinus, ALT, None);
     assert!(h.selected(0).is_empty());
 }
 
@@ -532,20 +632,24 @@ fn shift_f2_compares_directories() {
 #[test]
 fn typed_text_goes_to_the_command_line() {
     let mut h = harness();
-    h.key_text(Key::L, Some(Key::L), NONE, Some("l"));
-    h.key_text(Key::S, Some(Key::S), NONE, Some("s"));
-    assert_eq!(h.app.cmd, "ls");
-    h.key_text(Key::Space, Some(Key::Space), NONE, Some(" "));
-    assert_eq!(
-        h.app.cmd, "ls ",
-        "Space types a space once the command line is not empty"
-    );
+    h.key_text(Key::L, NONE, Some("l"));
+    h.key_text(Key::S, NONE, Some("s"));
+    assert_eq!(h.cmd(), "ls");
+    h.key_text(Key::Space, NONE, Some(" "));
+    assert_eq!(h.cmd(), "ls ", "Space types a space once the command line is not empty");
     assert!(h.selected(0).is_empty());
     h.press(Key::Backspace, NONE);
-    assert_eq!(h.app.cmd, "ls");
+    assert_eq!(h.cmd(), "ls");
     assert_eq!(h.dir(0), h.left, "Backspace edits the command line instead of going up");
     h.press(Key::Escape, NONE);
-    assert!(h.app.cmd.is_empty());
+    assert!(h.cmd().is_empty());
+}
+
+#[test]
+fn non_ascii_text_goes_to_the_command_line() {
+    let mut h = harness();
+    h.type_text("čšž");
+    assert_eq!(h.cmd(), "čšž");
 }
 
 #[test]
@@ -554,10 +658,10 @@ fn command_line_caret_editing() {
     h.type_text("ac");
     h.press(Key::ArrowLeft, NONE);
     h.type_text("b");
-    assert_eq!(h.app.cmd, "abc");
+    assert_eq!(h.cmd(), "abc");
     h.press(Key::Home, NONE);
     h.press(Key::Delete, NONE);
-    assert_eq!(h.app.cmd, "bc");
+    assert_eq!(h.cmd(), "bc");
 }
 
 #[test]
@@ -565,16 +669,16 @@ fn ctrl_enter_and_ctrl_p_fill_the_command_line() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::Enter, CTRL);
-    assert_eq!(h.app.cmd, "alpha.txt ");
+    assert_eq!(h.cmd(), "alpha.txt ");
     h.press(Key::Escape, NONE);
     h.press(Key::Enter, ctrl_shift());
     assert_eq!(
-        h.app.cmd,
+        h.cmd(),
         format!("{} ", util::quote_arg(&h.left.join("alpha.txt").to_string_lossy()))
     );
     h.press(Key::Escape, NONE);
     h.press(Key::P, CTRL);
-    assert_eq!(h.app.cmd, format!("{}{}", h.left.display(), std::path::MAIN_SEPARATOR));
+    assert_eq!(h.cmd(), format!("{}{}", h.left.display(), std::path::MAIN_SEPARATOR));
 }
 
 #[test]
@@ -583,25 +687,25 @@ fn alt_f8_and_ctrl_e_recall_commands() {
     h.type_text("cd docs");
     h.press(Key::Enter, NONE);
     h.press(Key::E, CTRL);
-    assert_eq!(h.app.cmd, "cd docs");
+    assert_eq!(h.cmd(), "cd docs");
     h.press(Key::Escape, NONE);
     h.press(Key::F8, ALT);
-    assert!(matches!(&h.app.dialog, Some(Dialog::Chooser(c)) if c.kind == ChooserKind::CmdHistory));
+    assert!(matches!(&h.app().dialog, Some(Dialog::Chooser(c)) if c.kind == ChooserKind::CmdHistory));
     h.press(Key::Enter, NONE);
-    assert_eq!(h.app.cmd, "cd docs");
+    assert_eq!(h.cmd(), "cd docs");
 }
 
 #[test]
 fn alt_letters_start_quick_search() {
     let mut h = harness();
-    h.key_text(Key::G, Some(Key::G), ALT, Some("g"));
+    h.key_text(Key::G, ALT, Some("g"));
     assert_eq!(h.cursor_name(), "gamma.rs");
-    assert!(h.app.cmd.is_empty());
-    h.key_text(Key::B, Some(Key::B), ALT, Some("b"));
-    assert!(h.app.quick.is_some());
+    assert!(h.cmd().is_empty());
+    h.key_text(Key::B, ALT, Some("b"));
+    assert!(h.app().quick.is_some());
     h.press(Key::Escape, NONE);
-    assert!(h.app.quick.is_none());
-    h.key_text(Key::B, Some(Key::B), ALT, Some("b"));
+    assert!(h.app().quick.is_none());
+    h.key_text(Key::B, ALT, Some("b"));
     assert_eq!(h.cursor_name(), "beta.txt");
     h.press(Key::ArrowDown, NONE);
     assert_eq!(
@@ -610,22 +714,27 @@ fn alt_letters_start_quick_search() {
         "Down jumps to the next match (there is none)"
     );
     h.press(Key::Backspace, NONE);
-    assert!(h.app.quick.is_none(), "deleting the last character closes quick search");
+    assert!(
+        h.app().quick.is_none(),
+        "deleting the last character closes quick search"
+    );
 }
 
 #[test]
 fn quick_search_with_plain_letters_when_configured() {
     let mut h = harness();
-    h.app.settings.quick_search_letters = true;
+    h.update(|a, _| a.settings.quick_search_letters = true);
     h.type_text("b");
     assert_eq!(h.cursor_name(), "beta.txt");
-    assert!(h.app.cmd.is_empty());
+    assert!(h.cmd().is_empty());
+    h.type_text("e");
+    assert_eq!(h.app().quick.as_ref().map(|q| q.text.clone()), Some("be".into()));
 }
 
 #[test]
 fn quick_search_enter_opens_the_match() {
     let mut h = harness();
-    h.key_text(Key::D, Some(Key::D), ALT, Some("d"));
+    h.key_text(Key::D, ALT, Some("d"));
     h.press(Key::Enter, NONE);
     assert_eq!(h.dir(0), h.left.join("docs"));
 }
@@ -637,7 +746,7 @@ fn ctrl_s_quick_filter() {
     h.type_text("ta");
     assert_eq!(h.names(0), ["..", "beta.txt"]);
     h.press(Key::Enter, NONE);
-    assert!(h.app.quick.is_none());
+    assert!(h.app().quick.is_none());
     assert_eq!(h.names(0), ["..", "beta.txt"], "the filter stays after Enter");
     h.press(Key::Escape, NONE);
     assert_eq!(h.names(0).len(), 5, "Esc removes the filter");
@@ -649,27 +758,27 @@ fn ctrl_s_quick_filter() {
 fn ctrl_f3_to_f7_sort() {
     let mut h = harness();
     h.press(Key::F3, CTRL);
-    assert!(h.app.tab().sort_desc, "Ctrl+F3 on name-sorted list reverses");
+    assert!(h.app().tab().sort_desc, "Ctrl+F3 on name-sorted list reverses");
     h.press(Key::F6, CTRL);
-    assert_eq!(h.app.tab().sort, SortMode::Size);
+    assert_eq!(h.app().tab().sort, SortMode::Size);
     assert_eq!(&h.names(0)[2..], ["gamma.rs", "alpha.txt", "beta.txt"]);
     h.press(Key::F4, CTRL);
-    assert_eq!(h.app.tab().sort, SortMode::Ext);
+    assert_eq!(h.app().tab().sort, SortMode::Ext);
     h.press(Key::F5, CTRL);
-    assert_eq!(h.app.tab().sort, SortMode::Date);
+    assert_eq!(h.app().tab().sort, SortMode::Date);
     h.press(Key::F7, CTRL);
-    assert_eq!(h.app.tab().sort, SortMode::Unsorted);
+    assert_eq!(h.app().tab().sort, SortMode::Unsorted);
 }
 
 #[test]
 fn ctrl_f1_f2_switch_brief_and_full_view() {
     let mut h = harness();
     h.press(Key::F1, CTRL);
-    assert_eq!(h.app.tab().view, ViewMode::Brief);
+    assert_eq!(h.app().tab().view, ViewMode::Brief);
     h.press(Key::ArrowRight, NONE);
     assert_eq!(h.cursor_name(), "gamma.rs", "Right moves one column in brief view");
     h.press(Key::F2, CTRL);
-    assert_eq!(h.app.tab().view, ViewMode::Full);
+    assert_eq!(h.app().tab().view, ViewMode::Full);
 }
 
 #[test]
@@ -699,16 +808,16 @@ fn ctrl_h_toggles_hidden_files() {
 fn ctrl_t_w_tab_manage_folder_tabs() {
     let mut h = harness();
     h.press(Key::T, CTRL);
-    assert_eq!(h.app.panels[0].tabs.len(), 2);
-    assert_eq!(h.app.panels[0].active, 1);
+    assert_eq!(h.app().panels[0].tabs.len(), 2);
+    assert_eq!(h.app().panels[0].active, 1);
     h.press(Key::Tab, CTRL);
-    assert_eq!(h.app.panels[0].active, 0);
+    assert_eq!(h.app().panels[0].active, 0);
     h.press(Key::Tab, ctrl_shift());
-    assert_eq!(h.app.panels[0].active, 1);
+    assert_eq!(h.app().panels[0].active, 1);
     h.press(Key::W, CTRL);
-    assert_eq!(h.app.panels[0].tabs.len(), 1);
+    assert_eq!(h.app().panels[0].tabs.len(), 1);
     h.press(Key::W, CTRL);
-    assert_eq!(h.app.panels[0].tabs.len(), 1, "the last tab cannot be closed");
+    assert_eq!(h.app().panels[0].tabs.len(), 1, "the last tab cannot be closed");
 }
 
 #[test]
@@ -716,11 +825,11 @@ fn ctrl_up_opens_directory_in_new_tab() {
     let mut h = harness();
     h.goto("docs");
     h.press(Key::ArrowUp, CTRL);
-    assert_eq!(h.app.panels[0].tabs.len(), 2);
+    assert_eq!(h.app().panels[0].tabs.len(), 2);
     assert_eq!(h.dir(0), h.left.join("docs"));
     h.press(Key::ArrowUp, ctrl_shift());
     assert_eq!(
-        h.app.panels[1].tabs.len(),
+        h.app().panels[1].tabs.len(),
         2,
         "Ctrl+Shift+Up opens it in the other panel"
     );
@@ -730,12 +839,12 @@ fn ctrl_up_opens_directory_in_new_tab() {
 fn ctrl_b_branch_view_lists_files_of_subdirectories() {
     let mut h = harness();
     h.press(Key::B, CTRL);
-    assert!(matches!(h.app.tab().loc, Location::List { .. }));
+    assert!(matches!(h.app().tab().loc, Location::List { .. }));
     let sep = std::path::MAIN_SEPARATOR;
     assert!(h.names(0).contains(&format!("docs{sep}readme.md")));
     h.press(Key::Backspace, NONE);
     assert_eq!(h.dir(0), h.left);
-    assert!(h.app.tab().loc.is_fs());
+    assert!(h.app().tab().loc.is_fs());
 }
 
 // ------------------------------------------------------------------ file operations
@@ -747,7 +856,7 @@ fn f5_copies_to_the_other_panel() {
     h.press(Key::F5, NONE);
     assert!(matches!(h.input().kind, InputKind::CopyTo { is_move: false, .. }));
     let expected = format!("{}{}", h.right.display(), std::path::MAIN_SEPARATOR);
-    assert_eq!(h.input().value, expected, "target defaults to the other panel");
+    assert_eq!(h.input().value.text, expected, "target defaults to the other panel");
     h.press(Key::Enter, NONE);
     h.wait_ops();
     assert_eq!(fs::read_to_string(h.right.join("alpha.txt")).unwrap(), "aaaaa");
@@ -756,6 +865,27 @@ fn f5_copies_to_the_other_panel() {
         h.names(1).contains(&"alpha.txt".to_string()),
         "target panel is refreshed"
     );
+}
+
+#[test]
+fn typing_into_a_dialog_replaces_the_selected_value() {
+    let mut h = harness();
+    h.goto("alpha.txt");
+    h.press(Key::F7, NONE);
+    assert_eq!(
+        h.input().value.selected_text(),
+        "alpha.txt",
+        "the proposed name is selected"
+    );
+    h.type_text("Nový");
+    assert_eq!(h.input().value.text, "Nový", "typing replaces the selection");
+    h.press(Key::Backspace, NONE);
+    h.press(Key::ArrowLeft, NONE);
+    h.type_text("_");
+    assert_eq!(h.input().value.text, "No_v");
+    assert!(h.cmd().is_empty(), "nothing reaches the command line");
+    h.press(Key::Enter, NONE);
+    assert!(h.left.join("No_v").is_dir());
 }
 
 #[test]
@@ -790,7 +920,12 @@ fn shift_f5_copies_within_the_same_directory() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::F5, SHIFT);
-    assert_eq!(h.input().value, "alpha.txt");
+    assert_eq!(h.input().value.text, "alpha.txt");
+    assert_eq!(
+        h.input().value.selected_text(),
+        "alpha",
+        "the name without extension is selected"
+    );
     h.answer_input("alpha copy.txt");
     h.wait_ops();
     assert_eq!(fs::read_to_string(h.left.join("alpha copy.txt")).unwrap(), "aaaaa");
@@ -811,7 +946,7 @@ fn escape_cancels_a_dialog() {
     let mut h = harness();
     h.press(Key::F7, NONE);
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
     assert_eq!(h.names(0).len(), 5);
 }
 
@@ -820,7 +955,7 @@ fn shift_f8_deletes_after_confirmation() {
     let mut h = harness();
     h.goto("gamma.rs");
     h.press(Key::F8, SHIFT);
-    match &h.app.dialog {
+    match &h.app().dialog {
         Some(Dialog::Confirm {
             action: ConfirmAction::Delete { paths, trash },
             ..
@@ -840,25 +975,27 @@ fn delete_key_and_escape_keep_the_file() {
     let mut h = harness();
     h.goto("gamma.rs");
     h.press(Key::Delete, NONE);
-    assert!(matches!(h.app.dialog, Some(Dialog::Confirm { .. })));
+    assert!(matches!(h.app().dialog, Some(Dialog::Confirm { .. })));
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
     assert!(h.left.join("gamma.rs").exists());
 }
 
 #[test]
-fn shift_delete_as_cut_event_deletes_permanently() {
-    // On Windows egui reports Shift+Del as a Cut event.
+fn shift_delete_deletes_permanently() {
     let mut h = harness();
     h.goto("gamma.rs");
-    h.frame_with(vec![Event::Cut], SHIFT);
+    h.press(Key::Delete, SHIFT);
     assert!(matches!(
-        h.app.dialog,
+        h.app().dialog,
         Some(Dialog::Confirm {
             action: ConfirmAction::Delete { trash: false, .. },
             ..
         })
     ));
+    h.key_text(Key::Y, NONE, Some("y"));
+    h.wait_ops();
+    assert!(!h.left.join("gamma.rs").exists());
 }
 
 #[test]
@@ -866,11 +1003,14 @@ fn shift_f6_renames_in_place() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::F6, SHIFT);
-    assert_eq!(h.app.rename.as_ref().map(|r| r.text.as_str()), Some("alpha.txt"));
-    h.frame(vec![]);
-    h.app.rename.as_mut().unwrap().text = "omega.txt".into();
+    assert_eq!(
+        h.app().rename.as_ref().map(|r| r.field.text.clone()),
+        Some("alpha.txt".into())
+    );
+    // The name without the extension is selected, so typing replaces just that.
+    h.type_text("omega");
     h.press(Key::Enter, NONE);
-    assert!(h.app.rename.is_none());
+    assert!(h.app().rename.is_none());
     assert!(h.left.join("omega.txt").exists());
     assert!(!h.left.join("alpha.txt").exists());
     assert_eq!(h.cursor_name(), "omega.txt");
@@ -881,10 +1021,21 @@ fn shift_f6_escape_cancels_rename() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::F6, SHIFT);
-    h.frame(vec![]);
-    h.app.rename.as_mut().unwrap().text = "nope.txt".into();
+    h.type_text("nope");
     h.press(Key::Escape, NONE);
-    assert!(h.app.rename.is_none());
+    assert!(h.app().rename.is_none());
+    assert!(h.left.join("alpha.txt").exists());
+    assert!(h.cmd().is_empty());
+}
+
+#[test]
+fn clicking_elsewhere_cancels_the_inline_rename() {
+    let mut h = harness();
+    h.goto("alpha.txt");
+    h.press(Key::F6, SHIFT);
+    let p = h.row_pos(1, 0);
+    h.click(p);
+    assert!(h.app().rename.is_none());
     assert!(h.left.join("alpha.txt").exists());
 }
 
@@ -892,15 +1043,16 @@ fn shift_f6_escape_cancels_rename() {
 fn clipboard_copy_and_paste_files() {
     let mut h = harness();
     h.goto("alpha.txt");
-    h.frame(vec![Event::Copy]);
+    h.press(Key::C, CTRL);
     let text = h
-        .app
+        .app()
         .clipboard
         .as_ref()
         .map(|c| c.text.clone())
         .expect("Ctrl+C copies files");
+    assert_eq!(h.clipboard(), Some(text), "the paths are on the system clipboard too");
     h.press(Key::Tab, NONE);
-    h.frame(vec![Event::Paste(text)]);
+    h.press(Key::V, CTRL);
     h.wait_ops();
     assert!(h.right.join("alpha.txt").exists());
     assert!(h.left.join("alpha.txt").exists());
@@ -910,10 +1062,9 @@ fn clipboard_copy_and_paste_files() {
 fn clipboard_cut_and_paste_moves_files() {
     let mut h = harness();
     h.goto("beta.txt");
-    h.frame_with(vec![Event::Cut], CTRL);
-    let text = h.app.clipboard.as_ref().unwrap().text.clone();
+    h.press(Key::X, CTRL);
     h.press(Key::Tab, NONE);
-    h.frame(vec![Event::Paste(text)]);
+    h.press(Key::V, CTRL);
     h.wait_ops();
     assert!(h.right.join("beta.txt").exists());
     assert!(!h.left.join("beta.txt").exists());
@@ -922,8 +1073,9 @@ fn clipboard_cut_and_paste_moves_files() {
 #[test]
 fn pasting_foreign_text_goes_to_the_command_line() {
     let mut h = harness();
-    h.frame(vec![Event::Paste("echo hi".into())]);
-    assert_eq!(h.app.cmd, "echo hi");
+    h.cx.write_to_clipboard(ClipboardItem::new_string("echo hi".into()));
+    h.press(Key::V, CTRL);
+    assert_eq!(h.cmd(), "echo hi");
 }
 
 #[test]
@@ -932,7 +1084,7 @@ fn alt_f5_packs_and_archives_can_be_browsed_extracted_and_unpacked() {
     h.goto("alpha.txt");
     h.press(Key::F5, ALT);
     let zip = h.right.join("alpha.zip");
-    assert_eq!(h.input().value, zip.to_string_lossy());
+    assert_eq!(h.input().value.text, zip.to_string_lossy());
     h.press(Key::Enter, NONE);
     h.wait_ops();
     assert!(zip.is_file());
@@ -941,7 +1093,7 @@ fn alt_f5_packs_and_archives_can_be_browsed_extracted_and_unpacked() {
     h.press(Key::Tab, NONE);
     h.goto("alpha.zip");
     h.press(Key::Enter, NONE);
-    assert!(matches!(h.app.tab().loc, Location::Archive { .. }));
+    assert!(matches!(h.app().tab().loc, Location::Archive { .. }));
     assert_eq!(h.names(1), ["..", "alpha.txt"]);
 
     // F5 inside the archive extracts
@@ -990,12 +1142,38 @@ fn f3_opens_the_lister() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::F3, NONE);
-    assert_eq!(h.app.viewers.len(), 1);
-    assert_eq!(h.app.viewers[0].path, h.left.join("alpha.txt"));
-    h.frame(vec![]);
-    h.app.viewers[0].open = false;
-    h.frame(vec![]);
-    assert!(h.app.viewers.is_empty());
+    assert_eq!(h.listers(), [h.left.join("alpha.txt")]);
+    // Esc in the Lister window closes it.
+    let w = h.lister_windows()[0];
+    h.cx.dispatch_keystroke(w.into(), crate::keys::keystroke(Key::Escape, NONE, None));
+    h.frame();
+    h.update(|_, _| ());
+    assert!(h.listers().is_empty());
+}
+
+#[test]
+fn lister_keys_switch_modes_and_files() {
+    let mut h = harness();
+    h.goto("alpha.txt");
+    h.press(Key::F3, NONE);
+    let w = h.lister_windows()[0];
+    let key = |h: &mut H, k: Key, text: Option<&str>| {
+        h.cx.dispatch_keystroke(w.into(), crate::keys::keystroke(k, NONE, text));
+        h.frame();
+    };
+    key(&mut h, Key::Num3, Some("3"));
+    let mode = |h: &H| w.read(&h.cx.app.borrow()).map(|v| v.viewer.mode).unwrap();
+    assert_eq!(mode(&h), crate::viewer::Mode::Hex);
+    key(&mut h, Key::N, Some("n"));
+    assert_eq!(h.listers(), [h.left.join("beta.txt")], "N shows the next file");
+    // F7 opens the find bar; typed text goes into its field, not to the key map.
+    key(&mut h, Key::F7, None);
+    key(&mut h, Key::N, Some("n"));
+    assert_eq!(
+        h.listers(),
+        [h.left.join("beta.txt")],
+        "'n' was typed into the find field"
+    );
 }
 
 #[test]
@@ -1003,7 +1181,7 @@ fn f3_on_a_directory_computes_its_size() {
     let mut h = harness();
     h.goto("docs");
     h.press(Key::F3, NONE);
-    assert!(h.app.viewers.is_empty());
+    assert!(h.listers().is_empty());
     h.wait("directory size", |a| {
         a.panels[0]
             .tab()
@@ -1019,14 +1197,32 @@ fn ctrl_q_quick_view_follows_the_cursor() {
     h.press(Key::Q, CTRL);
     h.goto("alpha.txt");
     assert_eq!(
-        h.app.qv.as_ref().map(|v| v.path.clone()),
+        h.app().qv.as_ref().map(|v| v.path.clone()),
         Some(h.left.join("alpha.txt"))
     );
     h.press(Key::ArrowDown, NONE);
-    h.frame(vec![]);
-    assert_eq!(h.app.qv.as_ref().map(|v| v.path.clone()), Some(h.left.join("beta.txt")));
+    assert_eq!(
+        h.app().qv.as_ref().map(|v| v.path.clone()),
+        Some(h.left.join("beta.txt"))
+    );
     h.press(Key::Q, CTRL);
-    assert!(h.app.qv.is_none());
+    assert!(h.app().qv.is_none());
+}
+
+#[test]
+fn quick_view_follows_the_cursor_without_waiting_for_the_timer() {
+    let mut h = harness();
+    h.goto("alpha.txt");
+    h.press_only(Key::Q, CTRL);
+    assert_eq!(
+        h.app().qv.as_ref().map(|v| v.path.clone()),
+        Some(h.left.join("alpha.txt"))
+    );
+    h.press_only(Key::ArrowDown, NONE);
+    assert_eq!(
+        h.app().qv.as_ref().map(|v| v.path.clone()),
+        Some(h.left.join("beta.txt"))
+    );
 }
 
 #[test]
@@ -1035,10 +1231,10 @@ fn ctrl_l_shows_occupied_space() {
     h.press(Key::A, CTRL);
     h.press(Key::L, CTRL);
     h.wait("size summary", |a| matches!(a.dialog, Some(Dialog::Message { .. })));
-    match &h.app.dialog {
+    match &h.app().dialog {
         Some(Dialog::Message { text, .. }) => assert!(text.contains("25 bytes"), "{text}"),
         _ => unreachable!(),
-    }
+    };
 }
 
 #[test]
@@ -1046,25 +1242,47 @@ fn alt_enter_shows_properties() {
     let mut h = harness();
     h.goto("alpha.txt");
     h.press(Key::Enter, ALT);
-    match &h.app.dialog {
+    match &h.app().dialog {
         Some(Dialog::Properties { lines, .. }) => {
             assert!(lines.iter().any(|(k, v)| k == "Name" && v == "alpha.txt"));
             assert!(lines.iter().any(|(k, v)| k == "Size" && v.starts_with("5 bytes")));
         }
         _ => panic!("Alt+Enter shows properties"),
-    }
+    };
 }
 
 #[test]
 fn alt_f7_opens_find_files_in_the_current_directory() {
     let mut h = harness();
     h.press(Key::F7, ALT);
-    match &h.app.dialog {
-        Some(Dialog::Find(f)) => assert_eq!(PathBuf::from(&f.dir), h.left),
+    match &h.app().dialog {
+        Some(Dialog::Find(f)) => assert_eq!(PathBuf::from(&f.dir.text), h.left),
         _ => panic!("Alt+F7 opens Find files"),
     }
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
+}
+
+#[test]
+fn find_files_searches_and_goes_to_the_result() {
+    let mut h = harness();
+    h.press(Key::F7, ALT);
+    h.update(|a, _| a.dialog.as_mut().unwrap().field_mut().unwrap().set("readme*"));
+    h.press(Key::Enter, NONE);
+    h.wait("search results", |a| match &a.dialog {
+        Some(Dialog::Find(f)) => !f.running && f.job.is_some(),
+        _ => false,
+    });
+    h.frame();
+    match &h.app().dialog {
+        Some(Dialog::Find(f)) => assert_eq!(f.results, [h.left.join("docs").join("readme.md")]),
+        _ => panic!("Find files stays open"),
+    }
+    // After the search, Enter goes to the selected file.
+    h.press(Key::Enter, NONE);
+    assert!(!h.has_dialog());
+    assert_eq!(h.dir(0), h.left.join("docs"));
+    assert_eq!(h.cursor_name(), "readme.md");
 }
 
 #[test]
@@ -1072,19 +1290,19 @@ fn find_feed_to_listbox_shows_results_in_the_panel() {
     let mut h = harness();
     let items = vec![h.left.join("docs/readme.md")];
     let base = h.left.clone();
-    let ctx = h.ctx.clone();
-    h.app.handle_dialog_out(
-        &ctx,
-        DlgOut::FindFeed {
-            base,
-            items,
-            masks: "*.md".into(),
-        },
-    );
-    h.frame(vec![]);
-    assert!(matches!(h.app.tab().loc, Location::List { .. }));
+    h.update(move |a, cx| {
+        a.handle_dialog_out(
+            cx,
+            DlgOut::FindFeed {
+                base,
+                items,
+                masks: "*.md".into(),
+            },
+        )
+    });
+    assert!(matches!(h.app().tab().loc, Location::List { .. }));
     assert_eq!(h.names(0).len(), 2);
-    assert_eq!(h.app.last_find_mask, "*.md");
+    assert_eq!(h.app().last_find_mask, "*.md");
 }
 
 #[test]
@@ -1094,23 +1312,41 @@ fn ctrl_m_opens_multi_rename_for_the_selection() {
     h.press(Key::Insert, NONE);
     h.press(Key::Insert, NONE);
     h.press(Key::M, CTRL);
-    match &h.app.dialog {
-        Some(Dialog::MultiRename(m)) => assert_eq!(m.files.len(), 2),
+    match &h.app().dialog {
+        Some(Dialog::MultiRename(m)) => assert_eq!(m.mr.files.len(), 2),
         _ => panic!("Ctrl+M opens the Multi-Rename tool"),
     }
-    h.frame(vec![]);
+    // Typed text edits the mask and updates the preview.
+    h.press(Key::End, NONE);
+    h.type_text("_x");
+    match &h.app().dialog {
+        Some(Dialog::MultiRename(m)) => assert_eq!(m.mr.preview[0].1, "alpha_x.txt"),
+        _ => unreachable!(),
+    }
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
+}
+
+#[test]
+fn options_dialog_edits_and_saves_settings() {
+    let mut h = harness();
+    h.update(|a, cx| a.action(cx, Action::Options));
+    assert!(matches!(h.app().dialog, Some(Dialog::Options(_))));
+    // The first field (date format) has the keyboard.
+    h.press(Key::A, CTRL);
+    h.type_text("%Y");
+    h.press(Key::Enter, NONE);
+    assert!(!h.has_dialog());
+    assert_eq!(h.app().settings.date_format, "%Y");
 }
 
 #[test]
 fn f1_opens_help() {
     let mut h = harness();
     h.press(Key::F1, NONE);
-    assert!(matches!(h.app.dialog, Some(Dialog::Help)));
-    h.frame(vec![]);
+    assert!(matches!(h.app().dialog, Some(Dialog::Help)));
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
+    assert!(!h.has_dialog());
 }
 
 // ------------------------------------------------------------------ mouse & misc
@@ -1139,23 +1375,26 @@ fn long_paths_are_shortened_from_the_front() {
     fs::create_dir_all(&deep).unwrap();
     h.type_text(&format!("cd {}", deep.display()));
     h.press(Key::Enter, NONE);
-    h.frame(vec![]);
+    h.frame();
     assert_eq!(h.dir(0), deep);
-    let header = h.app.header_text[0].clone();
+    let header = h.app().header_text[0].clone();
     assert!(header.starts_with('…'), "{header}");
     let tail = format!("the_current_folder{}*.*", std::path::MAIN_SEPARATOR);
     assert!(header.ends_with(&tail), "the current folder stays visible: {header}");
-    assert!(!h.app.header_text[1].starts_with('…'), "short paths are shown in full");
+    assert!(
+        !h.app().header_text[1].starts_with('…'),
+        "short paths are shown in full"
+    );
     // The long prompt is shortened too, so the command line keeps most of the width.
-    assert!(h.app.cmd_rect.width() > 1280.0 * 0.55, "{:?}", h.app.cmd_rect);
+    let w = f32::from(h.app().cmd_rect.size.width);
+    assert!(w > 1280.0 * 0.55, "{w}");
 }
 
 #[test]
 fn command_line_field_fills_the_rest_of_the_line() {
-    let mut h = harness();
-    h.frame(vec![]);
-    let r = h.app.cmd_rect;
-    assert!(r.max.x > 1280.0 - 24.0, "{r:?}");
+    let h = harness();
+    let r = h.app().cmd_rect;
+    assert!(f32::from(r.origin.x + r.size.width) > 1280.0 - 24.0, "{r:?}");
 }
 
 #[test]
@@ -1174,7 +1413,70 @@ fn clicking_the_other_panel_activates_it() {
     let mut h = harness();
     let p = h.row_pos(1, 0);
     h.click(p);
-    assert_eq!(h.app.active, 1);
+    assert_eq!(h.app().active, 1);
+}
+
+#[test]
+fn mouse_wheel_scrolls_the_list() {
+    let mut h = harness();
+    for i in 0..120 {
+        fs::write(h.left.join(format!("file{i:03}.txt")), "x").unwrap();
+    }
+    h.press(Key::R, CTRL);
+    let p = h.row_pos(0, 3);
+    h.cx.simulate_event(gpui::ScrollEvent {
+        position: p,
+        delta: gpui::ScrollDelta::Lines(point(0.0, -5.0)),
+        ..Default::default()
+    });
+    h.frame();
+    assert_eq!(h.app().tab().scroll, 5);
+    assert_eq!(h.app().tab().cursor, 0, "scrolling does not move the cursor");
+}
+
+#[test]
+fn right_click_opens_the_context_menu() {
+    let mut h = harness();
+    let p = h.row_pos(0, 3);
+    h.mouse_down(p, MouseButton::Right);
+    assert_eq!(h.cursor_name(), "beta.txt");
+    assert!(matches!(
+        h.app().popup.as_ref().map(|p| &p.kind),
+        Some(PopupKind::Context)
+    ));
+    // Keyboard: Down to the first item ("Open"), Escape closes.
+    h.press(Key::Escape, NONE);
+    assert!(h.app().popup.is_none());
+    // Properties from the menu (last item).
+    h.mouse_down(p, MouseButton::Right);
+    h.press(Key::ArrowUp, NONE);
+    h.press(Key::Enter, NONE);
+    assert!(matches!(h.app().dialog, Some(Dialog::Properties { .. })));
+}
+
+#[test]
+fn the_in_window_menu_bar_opens_menus() {
+    let mut h = harness();
+    let titles = h.app().menu_model().len();
+    let help = MENU_TITLE_BASE + titles - 1;
+    let b = h
+        .app()
+        .geo
+        .borrow()
+        .fields
+        .get(&help)
+        .copied()
+        .expect("Help menu title painted");
+    assert!(f32::from(b.origin.y) < 8.0, "the menu bar is at the top: {b:?}");
+    h.click(b.center());
+    assert!(matches!(h.app().popup.as_ref().map(|p| &p.kind), Some(PopupKind::MainMenu(i)) if *i == titles - 1));
+    h.press(Key::ArrowDown, NONE);
+    h.press(Key::Enter, NONE);
+    assert!(h.app().popup.is_none());
+    assert!(
+        matches!(h.app().dialog, Some(Dialog::Help)),
+        "the first Help item opens the shortcuts"
+    );
 }
 
 #[test]
@@ -1182,22 +1484,15 @@ fn dragging_files_to_the_other_panel_asks_to_copy() {
     let mut h = harness();
     let start = h.row_pos(0, 2); // alpha.txt
     let target = h.row_pos(1, 0);
-    h.frame(vec![Event::PointerMoved(start)]);
-    h.frame(vec![Event::PointerButton {
-        pos: start,
-        button: PointerButton::Primary,
-        pressed: true,
-        modifiers: NONE,
-    }]);
-    h.frame(vec![Event::PointerMoved(start + egui::vec2(30.0, 0.0))]);
-    h.frame(vec![Event::PointerMoved(target)]);
-    h.frame(vec![Event::PointerButton {
-        pos: target,
-        button: PointerButton::Primary,
-        pressed: false,
-        modifiers: NONE,
-    }]);
-    match &h.app.dialog {
+    let mods = gpui::Modifiers::default();
+    h.mouse_down(start, MouseButton::Left);
+    h.cx.simulate_mouse_move(point(start.x + px(30.0), start.y), Some(MouseButton::Left), mods);
+    h.cx.simulate_mouse_move(target, Some(MouseButton::Left), mods);
+    h.frame();
+    assert!(h.app().drag.is_some());
+    h.cx.simulate_mouse_up(target, MouseButton::Left, mods);
+    h.frame();
+    match &h.app().dialog {
         Some(Dialog::Input(InputDialog {
             kind: InputKind::CopyTo {
                 sources,
@@ -1208,20 +1503,7 @@ fn dragging_files_to_the_other_panel_asks_to_copy() {
             assert_eq!(sources, &[h.left.join("alpha.txt")]);
         }
         _ => panic!("dropping on the other panel opens the copy dialog"),
-    }
-}
-
-/// A file dropped from another application (egui models these as a trait object).
-#[derive(Debug)]
-struct TestDrop(PathBuf);
-
-impl egui::DroppedFile for TestDrop {
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        fs::read(&self.0).map_err(|e| e.to_string())
-    }
+    };
 }
 
 #[test]
@@ -1229,46 +1511,130 @@ fn dropped_files_from_other_apps_open_the_copy_dialog() {
     let mut h = harness();
     let f = h._tmp.path().join("outside.txt");
     fs::write(&f, "x").unwrap();
-    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(TestDrop(f.clone()));
-    h.run(RawInput {
-        dropped_files: vec![dropped],
-        ..Default::default()
+    let p = h.row_pos(1, 0);
+    h.cx.simulate_event(FileDropEvent::Entered {
+        position: p,
+        paths: ExternalPaths(vec![f.clone()].into()),
     });
+    h.cx.simulate_event(FileDropEvent::Submit { position: p });
+    h.frame();
     assert!(
-        matches!(&h.app.dialog, Some(Dialog::Input(d)) if matches!(&d.kind, InputKind::CopyTo { sources, .. } if sources == std::slice::from_ref(&f)))
+        matches!(&h.app().dialog, Some(Dialog::Input(d)) if matches!(&d.kind, InputKind::CopyTo { sources, .. } if sources == std::slice::from_ref(&f))),
+        "a drop opens the copy dialog"
     );
+    assert_eq!(h.app().active, 1, "into the panel the files were dropped on");
+}
+
+#[test]
+fn client_side_decorations_add_a_title_bar_and_a_resize_border() {
+    let mut h = harness();
+    assert!(
+        h.cx.debug_bounds("title-drag").is_none(),
+        "with server-side decorations the system draws the title bar"
+    );
+    // GNOME on Wayland: the app draws its own title bar and border.
+    let win = h.window.into();
+    h.cx.simulate_window_decorations_change(
+        win,
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        },
+    );
+    h.frame();
+    for sel in [
+        "title-drag",
+        "window-minimize",
+        "window-maximize",
+        "window-close",
+        "resize-top",
+        "resize-bottom-right",
+    ] {
+        assert!(h.cx.debug_bounds(sel).is_some(), "{sel} is drawn");
+    }
+    let inset = crate::widgets::FRAME_INSET;
+    assert!(
+        f32::from(h.app().list_rects[0].origin.x) >= inset,
+        "the content sits inside the resize border"
+    );
+    // The title bar keeps the menus.
+    let titles = h.app().menu_model().len();
+    assert!(h
+        .app()
+        .geo
+        .borrow()
+        .fields
+        .contains_key(&(MENU_TITLE_BASE + titles - 1)));
+    // Maximized (tiled on every side): no resize border.
+    h.cx.simulate_window_decorations_change(
+        win,
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::tiled(),
+        },
+    );
+    h.frame();
+    assert!(h.cx.debug_bounds("resize-top").is_none());
+    assert!(h.cx.debug_bounds("window-close").is_some());
+    // The close button quits like closing the window.
+    let close = h.cx.debug_bounds("window-close").unwrap();
+    h.click(close.center());
+    assert!(h.app().quit_requested);
+}
+
+#[test]
+fn the_lister_draws_its_own_title_bar_when_needed() {
+    let mut h = harness();
+    h.goto("alpha.txt");
+    h.press(Key::F3, NONE);
+    let w = h.lister_windows()[0];
+    let mut lcx = VisualTestContext::from_window(w.into(), &h.cx);
+    lcx.simulate_window_decorations_change(
+        w.into(),
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        },
+    );
+    lcx.run_until_parked();
+    let close = lcx.debug_bounds("window-close").expect("the Lister has a close button");
+    lcx.simulate_click(close.center(), gpui::Modifiers::default());
+    h.frame();
+    h.update(|_, _| ());
+    assert!(h.listers().is_empty(), "the close button closes the Lister");
 }
 
 #[test]
 fn every_dialog_renders_in_both_themes() {
     for dark in [false, true] {
         let mut h = harness();
-        h.app.settings.dark_mode = dark;
+        h.update(move |a, _| a.settings.dark_mode = dark);
         let dir = h.left.clone();
+        let settings = h.app().settings.clone();
         let dialogs: Vec<Dialog> = vec![
             Dialog::Help,
-            Dialog::Options(Box::new(h.app.settings.clone())),
+            Dialog::Options(Box::new(OptionsDialog::new(settings))),
             Dialog::Message {
                 title: "t".into(),
-                text: "x".into(),
+                text: "x\ny".into(),
             },
-            Dialog::Find(FindDialog::new(dir.clone(), "*".into())),
-            Dialog::MultiRename(MultiRename::new(dir.clone(), vec![dir.join("alpha.txt")])),
+            Dialog::Find(Box::new(FindDialog::new(dir.clone(), "*".into()))),
+            Dialog::MultiRename(Box::new(MrtDialog::new(MultiRename::new(
+                dir.clone(),
+                vec![dir.join("alpha.txt")],
+            )))),
             Dialog::Properties {
                 title: "p".into(),
                 lines: vec![("a".into(), "b".into())],
             },
         ];
         for d in dialogs {
-            h.app.dialog = Some(d);
-            h.frame(vec![]);
-            h.frame(vec![]);
-            assert!(h.app.dialog.is_some());
+            h.update(move |a, _| a.dialog = Some(d));
+            h.frame();
+            assert!(h.has_dialog());
+            assert_eq!(h.app().colors.dark, dark);
         }
-        h.app.dialog = None;
+        h.update(|a, _| a.dialog = None);
         h.press(Key::F1, CTRL);
         h.press(Key::Q, CTRL);
-        h.frame(vec![]);
+        h.frame();
     }
 }
 
@@ -1277,11 +1643,13 @@ fn settings_survive_a_save_and_restore() {
     let mut h = harness();
     h.press(Key::F6, CTRL);
     h.press(Key::T, CTRL);
-    h.app.hotlist.push(h.right.clone());
-    let st = h.app.persisted();
+    let right = h.right.clone();
+    h.update(move |a, _| a.hotlist.push(right));
+    let st = h.app().persisted();
     assert_eq!(st.left.tabs.len(), 2);
     assert_eq!(st.left.tabs[0].sort, SortMode::Size);
-    let restored = App::with_state(egui::Context::default(), st, &[]);
+    assert!(st.window.is_some(), "the window geometry is saved too");
+    let restored = App::with_state(st, &[], Notifier::noop());
     assert_eq!(restored.panels[0].tabs.len(), 2);
     assert_eq!(restored.panels[0].tabs[0].sort, SortMode::Size);
     assert_eq!(restored.hotlist, [h.right.clone()]);
@@ -1311,21 +1679,21 @@ fn is_mkdir_dialog(app: &App) -> bool {
 #[test]
 fn menu_check_marks_and_labels_follow_the_state() {
     let mut h = harness();
-    let hidden = h.app.settings.show_hidden;
-    assert_eq!(menu_entry(&h.app, Action::ViewFull), ("Full".into(), Some(true)));
-    assert_eq!(menu_entry(&h.app, Action::ViewBrief).1, Some(false));
+    let hidden = h.app().settings.show_hidden;
+    assert_eq!(menu_entry(&h.app(), Action::ViewFull), ("Full".into(), Some(true)));
+    assert_eq!(menu_entry(&h.app(), Action::ViewBrief).1, Some(false));
     assert_eq!(
-        menu_entry(&h.app, Action::SortName),
+        menu_entry(&h.app(), Action::SortName),
         ("Sort by name ↑".into(), Some(true))
     );
     assert_eq!(
-        menu_entry(&h.app, Action::SortSize),
+        menu_entry(&h.app(), Action::SortSize),
         ("Sort by size".into(), Some(false))
     );
-    assert_eq!(menu_entry(&h.app, Action::QuickView).1, Some(false));
-    assert_eq!(menu_entry(&h.app, Action::ToggleHidden).1, Some(hidden));
+    assert_eq!(menu_entry(&h.app(), Action::QuickView).1, Some(false));
+    assert_eq!(menu_entry(&h.app(), Action::ToggleHidden).1, Some(hidden));
     assert_eq!(
-        menu_entry(&h.app, Action::Reread).1,
+        menu_entry(&h.app(), Action::Reread).1,
         None,
         "a plain item has no check mark"
     );
@@ -1334,49 +1702,47 @@ fn menu_check_marks_and_labels_follow_the_state() {
     h.press(Key::F3, CTRL); // sort by name, descending
     h.press(Key::H, CTRL); // hidden files
     h.press(Key::Q, CTRL); // quick view
-    assert_eq!(menu_entry(&h.app, Action::ViewBrief).1, Some(true));
-    assert_eq!(menu_entry(&h.app, Action::ViewFull).1, Some(false));
+    assert_eq!(menu_entry(&h.app(), Action::ViewBrief).1, Some(true));
+    assert_eq!(menu_entry(&h.app(), Action::ViewFull).1, Some(false));
     assert_eq!(
-        menu_entry(&h.app, Action::SortName),
+        menu_entry(&h.app(), Action::SortName),
         ("Sort by name ↓".into(), Some(true))
     );
-    assert_eq!(menu_entry(&h.app, Action::ToggleHidden).1, Some(!hidden));
-    assert_eq!(menu_entry(&h.app, Action::QuickView).1, Some(true));
+    assert_eq!(menu_entry(&h.app(), Action::ToggleHidden).1, Some(!hidden));
+    assert_eq!(menu_entry(&h.app(), Action::QuickView).1, Some(true));
 }
 
 #[test]
 fn menu_about_shows_the_version() {
     let mut h = harness();
-    let ctx = h.ctx.clone();
-    h.app.menu_clicked(&ctx, Action::About);
-    match &h.app.dialog {
+    h.update(|a, cx| a.menu_clicked(cx, Action::About));
+    match &h.app().dialog {
         Some(Dialog::Message { title, text }) => {
             assert_eq!(title, "About Dual Commander");
             assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
         }
         _ => panic!("About opens no message box"),
-    }
+    };
 }
 
 #[test]
 fn menu_clicks_wait_for_the_open_dialog() {
     let mut h = harness();
-    let ctx = h.ctx.clone();
-    h.app.menu_clicked(&ctx, Action::Mkdir);
-    assert!(is_mkdir_dialog(&h.app), "a menu click runs its action");
+    h.update(|a, cx| a.menu_clicked(cx, Action::Mkdir));
+    assert!(is_mkdir_dialog(&h.app()), "a menu click runs its action");
     // The macOS menu bar stays clickable over a dialog: a click must not replace it.
-    h.app.menu_clicked(&ctx, Action::About);
-    assert!(is_mkdir_dialog(&h.app));
+    h.update(|a, cx| a.menu_clicked(cx, Action::About));
+    assert!(is_mkdir_dialog(&h.app()));
     h.press(Key::Escape, NONE);
-    assert!(h.app.dialog.is_none());
-    h.app.menu_clicked(&ctx, Action::About);
-    assert!(matches!(h.app.dialog, Some(Dialog::Message { .. })));
+    assert!(!h.has_dialog());
+    h.update(|a, cx| a.menu_clicked(cx, Action::About));
+    assert!(matches!(h.app().dialog, Some(Dialog::Message { .. })));
 }
 
 #[test]
 fn macos_menu_bar_has_about_and_quit_only_in_the_application_menu() {
     let h = harness();
-    let full = h.app.menu_model();
+    let full = h.app().menu_model();
     let mac = crate::menu::macos_menus(full.clone());
     let titles = |ms: &[Menu]| ms.iter().map(|m| m.title).collect::<Vec<_>>();
     assert_eq!(titles(&mac), titles(&full), "every menu stays");

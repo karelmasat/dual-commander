@@ -5,13 +5,13 @@
 //! files open instantly (they are memory-mapped). Modes: text, binary
 //! (fixed width), hex and image.
 
+use crate::keys::{Key, KeyPress};
 use crate::theme::Colors;
-use eframe::egui::{
-    self, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, Ui, Vec2,
-};
+use crate::widgets::{self as wd, bounds as rect};
+use gpui::{point, px, Bounds, Hsla, Pixels, Point, RenderImage, Window};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 
 const MAX_LINE: usize = 4096;
 const SMALL_FILE: u64 = 16 << 20;
@@ -25,7 +25,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Mode::Text => "Text",
             Mode::Binary => "Binary",
@@ -153,16 +153,40 @@ impl Data {
     }
 }
 
-/// Decoded image (downscaled for the GPU) and its original size, or an error.
-type Decoded = Result<(ColorImage, [u32; 2]), String>;
+/// Decoded image (downscaled for the GPU, BGRA as GPUI wants it), its size in
+/// pixels and its original size, or an error.
+type Decoded = Result<(Arc<RenderImage>, [u32; 2], [u32; 2]), String>;
 
 struct ImageState {
     rx: Option<Receiver<Decoded>>,
-    tex: Option<TextureHandle>,
+    tex: Option<Arc<RenderImage>>,
+    /// Size of `tex` in pixels.
+    size: [u32; 2],
     orig: [u32; 2],
     error: Option<String>,
     /// 0 = fit to window
     zoom: f32,
+}
+
+/// Where the viewer painted its parts in the last frame (for the mouse).
+#[derive(Clone, Copy, Default)]
+struct ViewGeo {
+    area: Bounds<Pixels>,
+    text: Bounds<Pixels>,
+    track: Bounds<Pixels>,
+    cw: f32,
+    rh: f32,
+}
+
+/// What a key did in the Lister.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewerKey {
+    Ignored,
+    Handled,
+    /// Esc: close the Lister window.
+    Close,
+    /// Ctrl+C: put this text on the clipboard.
+    Copy(String),
 }
 
 pub struct Viewer {
@@ -188,7 +212,7 @@ pub struct Viewer {
     find_text: String,
     find_case: bool,
     find_hex: bool,
-    find_focus: bool,
+    pub find_focus: bool,
     last_match: Option<(usize, usize)>,
     sel_anchor: Option<usize>,
     sel_head: Option<usize>,
@@ -197,6 +221,10 @@ pub struct Viewer {
     wheel_acc: f32,
     pub open: bool,
     size: u64,
+    geo: ViewGeo,
+    /// The mouse is selecting text / dragging the scrollbar.
+    dragging_text: bool,
+    dragging_bar: bool,
 }
 
 impl Viewer {
@@ -232,6 +260,9 @@ impl Viewer {
             wheel_acc: 0.0,
             open: true,
             size: 0,
+            geo: ViewGeo::default(),
+            dragging_text: false,
+            dragging_bar: false,
         };
         v.load(None);
         v
@@ -442,7 +473,7 @@ impl Viewer {
         let (tx, rx) = channel();
         let path = self.path.clone();
         std::thread::spawn(move || {
-            let r = (|| -> Result<(ColorImage, [u32; 2]), String> {
+            let r = (|| -> Decoded {
                 let img = image::ImageReader::open(&path)
                     .map_err(|e| e.to_string())?
                     .with_guessed_format()
@@ -456,15 +487,21 @@ impl Viewer {
                 } else {
                     img
                 };
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                Ok((ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), orig))
+                let mut rgba = img.to_rgba8();
+                let size = [rgba.width(), rgba.height()];
+                // GPUI expects BGRA.
+                for p in rgba.as_chunks_mut::<4>().0 {
+                    p.swap(0, 2);
+                }
+                let frame = image::Frame::new(rgba);
+                Ok((Arc::new(RenderImage::new(vec![frame])), size, orig))
             })();
             let _ = tx.send(r);
         });
         self.image = Some(ImageState {
             rx: Some(rx),
             tex: None,
+            size: [0, 0],
             orig: [0, 0],
             error: None,
             zoom: 0.0,
@@ -768,15 +805,12 @@ impl Viewer {
         }
     }
 
-    fn copy_selection(&mut self, ctx: &egui::Context) {
-        let Some(text) = self.selected_text() else {
-            return;
-        };
-        ctx.copy_text(text);
-        let Some((a, b)) = self.selection_range() else {
-            return;
-        };
+    /// The selected text for the clipboard (and a status message about it).
+    fn copy_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?;
+        let (a, b) = self.selection_range()?;
         self.status = format!("Copied {} byte(s)", b - a);
+        Some(text)
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -814,12 +848,13 @@ impl Viewer {
         expand_tabs(&self.decode(line)).len()
     }
 
-    fn text_offset_from_pos(&self, p: Pos2, r: Rect, cw: f32, rh: f32) -> Option<usize> {
-        if self.mode != Mode::Text || !r.contains(p) {
+    fn text_offset_from_pos(&self, p: Point<Pixels>, r: Bounds<Pixels>, cw: f32, rh: f32) -> Option<usize> {
+        if self.mode != Mode::Text || !r.contains(&p) {
             return None;
         }
-        let row_target = ((p.y - r.min.y) / rh.max(1.0)).floor().max(0.0) as usize;
-        let col_target = ((p.x - r.min.x) / cw.max(1.0)).floor().max(0.0) as usize;
+        let (px_, py_) = (f32::from(p.x), f32::from(p.y));
+        let row_target = ((py_ - wd::y(&r)) / rh.max(1.0)).floor().max(0.0) as usize;
+        let col_target = ((px_ - wd::x(&r)) / cw.max(1.0)).floor().max(0.0) as usize;
         let t = self.text();
         let len = t.len();
         let mut s = self.top.min(len);
@@ -866,97 +901,122 @@ impl Viewer {
 
     // ------------------------------------------------------------ keyboard
 
-    /// Handle viewer keys (sets `open = false` on Esc).
-    fn handle_keys(&mut self, ui: &Ui) {
-        let events = ui.input(|i| i.events.clone());
-        for ev in events {
-            if matches!(ev, egui::Event::Copy) {
-                self.copy_selection(ui.ctx());
-                continue;
-            }
-            let egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } = ev
-            else {
-                continue;
-            };
-            let ctrl = modifiers.ctrl || modifiers.mac_cmd;
-            let shift = modifiers.shift;
-            if self.find_open && self.find_focus {
-                match key {
-                    Key::Escape => {
-                        self.find_open = false;
-                        self.find_focus = false;
-                    }
-                    Key::Enter => {
-                        self.last_match = None;
-                        self.find(false);
-                    }
-                    Key::F3 => self.find(shift),
-                    _ => {}
-                }
-                continue;
-            }
-            match key {
+    /// A key in the Lister window (Esc closes it: [`ViewerKey::Close`]).
+    /// `find_field_focused`: the find bar's field has the keyboard.
+    pub fn key(&mut self, kp: &KeyPress, find_field_focused: bool) -> ViewerKey {
+        let ctrl = kp.mods.command();
+        let shift = kp.mods.shift;
+        if find_field_focused {
+            match kp.key {
                 Key::Escape => {
-                    if self.find_open {
-                        self.find_open = false;
-                    } else {
-                        self.open = false;
-                    }
+                    self.find_open = false;
+                    self.find_focus = false;
                 }
-                Key::ArrowDown => self.down(1),
-                Key::ArrowUp => self.up(1),
-                Key::PageDown | Key::Space => self.down(self.rows.saturating_sub(1).max(1)),
-                Key::PageUp => self.up(self.rows.saturating_sub(1).max(1)),
-                Key::Home => {
-                    self.home();
-                    if ctrl || self.mode != Mode::Text {
-                        self.hscroll = 0;
-                    }
-                }
-                Key::End => self.end(),
-                Key::ArrowRight if self.mode == Mode::Text && !self.wrap => {
-                    self.hscroll += if ctrl { 20 } else { 1 };
-                }
-                Key::ArrowLeft if self.mode == Mode::Text && !self.wrap => {
-                    self.hscroll = self.hscroll.saturating_sub(if ctrl { 20 } else { 1 });
-                }
-                Key::Num1 if !ctrl => self.set_mode(Mode::Text),
-                Key::Num2 if !ctrl => self.set_mode(Mode::Binary),
-                Key::Num3 if !ctrl => self.set_mode(Mode::Hex),
-                Key::Num4 if !ctrl => self.set_mode(Mode::Image),
-                Key::W if !ctrl => {
-                    self.wrap = !self.wrap;
-                    self.sub = 0;
-                }
-                Key::N if !ctrl => self.sibling(1),
-                Key::P if !ctrl => self.sibling(-1),
-                Key::F7 => {
-                    self.find_open = true;
-                    self.find_focus = true;
-                }
-                Key::F if ctrl => {
-                    self.find_open = true;
-                    self.find_focus = true;
+                Key::Enter => {
+                    self.last_match = None;
+                    self.find(false);
                 }
                 Key::F3 => self.find(shift),
-                Key::F2 | Key::F5 => {
-                    let m = self.mode;
-                    self.load(Some(m));
-                }
-                Key::C if ctrl => self.copy_selection(ui.ctx()),
-                Key::Plus | Key::Equals => self.zoom(1),
-                Key::Minus => self.zoom(-1),
-                _ => {}
+                _ => return ViewerKey::Ignored,
             }
+            return ViewerKey::Handled;
+        }
+        match kp.key {
+            Key::Escape => {
+                if self.find_open {
+                    self.find_open = false;
+                } else {
+                    self.open = false;
+                    return ViewerKey::Close;
+                }
+            }
+            Key::ArrowDown => self.down(1),
+            Key::ArrowUp => self.up(1),
+            Key::PageDown | Key::Space => self.down(self.rows.saturating_sub(1).max(1)),
+            Key::PageUp => self.up(self.rows.saturating_sub(1).max(1)),
+            Key::Home => {
+                self.home();
+                if ctrl || self.mode != Mode::Text {
+                    self.hscroll = 0;
+                }
+            }
+            Key::End => self.end(),
+            Key::ArrowRight if self.mode == Mode::Text && !self.wrap => {
+                self.hscroll += if ctrl { 20 } else { 1 };
+            }
+            Key::ArrowLeft if self.mode == Mode::Text && !self.wrap => {
+                self.hscroll = self.hscroll.saturating_sub(if ctrl { 20 } else { 1 });
+            }
+            Key::Num1 if !ctrl => self.set_mode(Mode::Text),
+            Key::Num2 if !ctrl => self.set_mode(Mode::Binary),
+            Key::Num3 if !ctrl => self.set_mode(Mode::Hex),
+            Key::Num4 if !ctrl => self.set_mode(Mode::Image),
+            Key::W if !ctrl => self.toggle_wrap(),
+            Key::N if !ctrl => self.sibling(1),
+            Key::P if !ctrl => self.sibling(-1),
+            Key::F7 => self.open_find(),
+            Key::F if ctrl => self.open_find(),
+            Key::F3 => self.find(shift),
+            Key::F2 | Key::F5 => self.reload(),
+            Key::C | Key::Insert if ctrl => {
+                return match self.copy_selection() {
+                    Some(t) => ViewerKey::Copy(t),
+                    None => ViewerKey::Handled,
+                }
+            }
+            Key::Plus | Key::KpPlus | Key::Equals => self.zoom(1),
+            Key::Minus | Key::KpMinus => self.zoom(-1),
+            _ => return ViewerKey::Ignored,
+        }
+        ViewerKey::Handled
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        self.find_focus = true;
+    }
+
+    pub fn toggle_wrap(&mut self) {
+        self.wrap = !self.wrap;
+        self.sub = 0;
+    }
+
+    pub fn reload(&mut self) {
+        let m = self.mode;
+        self.load(Some(m));
+    }
+
+    pub fn next_file(&mut self, delta: isize) {
+        self.sibling(delta);
+    }
+
+    /// The find text changed: the next search starts from the top of the view.
+    pub fn set_find_text(&mut self, t: &str) {
+        if self.find_text != t {
+            self.find_text = t.to_string();
+            self.last_match = None;
         }
     }
 
-    fn zoom(&mut self, dir: i32) {
+    pub fn find_options(&self) -> (bool, bool) {
+        (self.find_case, self.find_hex)
+    }
+
+    pub fn toggle_find_case(&mut self) {
+        self.find_case = !self.find_case;
+        self.last_match = None;
+    }
+
+    pub fn toggle_find_hex(&mut self) {
+        self.find_hex = !self.find_hex;
+        self.last_match = None;
+    }
+
+    pub fn status_message(&self) -> &str {
+        &self.status
+    }
+
+    pub fn zoom(&mut self, dir: i32) {
         if self.mode == Mode::Image {
             if let Some(img) = &mut self.image {
                 if img.zoom == 0.0 {
@@ -969,56 +1029,101 @@ impl Viewer {
         }
     }
 
-    // ------------------------------------------------------------ UI
+    // ------------------------------------------------------------ mouse
 
-    /// Show the viewer in its own window (viewport).
-    pub fn window_ui(&mut self, ui: &mut Ui, colors: &Colors) {
-        if ui.input(|i| i.viewport().close_requested()) {
-            self.open = false;
+    /// Left button pressed at `p`.
+    pub fn mouse_down(&mut self, p: Point<Pixels>) {
+        self.find_focus = false;
+        let g = self.geo;
+        if g.track.contains(&p) && self.mode != Mode::Image {
+            self.dragging_bar = true;
+            self.scrollbar_to(p);
+            return;
         }
-        egui::Panel::top(egui::Id::unique(("viewer_menu", self.id))).show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| self.menu(ui));
-        });
-        if self.find_open {
-            egui::Panel::top(egui::Id::unique(("viewer_find", self.id))).show(ui, |ui| self.find_bar(ui));
-        }
-        egui::Panel::bottom(egui::Id::unique(("viewer_status", self.id))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(self.status_text());
-                if !self.status.is_empty() {
-                    ui.separator();
-                    ui.label(&self.status);
+        if self.mode == Mode::Text {
+            self.dragging_text = true;
+            match self.text_offset_from_pos(p, g.text, g.cw, g.rh) {
+                Some(off) => {
+                    self.sel_anchor = Some(off);
+                    self.sel_head = Some(off);
                 }
-            });
-        });
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            let rect = ui.available_rect_before_wrap();
-            self.paint(ui, rect, colors, true);
-        });
-        self.handle_keys(ui);
+                None => self.clear_selection(),
+            }
+        }
     }
 
-    /// Show inside a panel (Ctrl+Q quick view). Does not take keyboard input.
-    pub fn embedded_ui(&mut self, ui: &mut Ui, rect: Rect, colors: &Colors) {
-        let status_h = 18.0;
-        let content = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - status_h));
-        self.paint(ui, content, colors, false);
-        let srect = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - status_h), rect.max);
-        ui.painter().rect_filled(srect, 0.0, colors.column_bg);
-        ui.painter().text(
-            srect.left_center() + Vec2::new(4.0, 0.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "{}  |  {}",
-                crate::util::file_name_string(&self.path),
-                self.status_text()
-            ),
-            FontId::proportional(12.0),
-            colors.column_text,
-        );
+    /// The mouse moved with the left button held.
+    pub fn mouse_drag(&mut self, p: Point<Pixels>) {
+        let g = self.geo;
+        if self.dragging_bar {
+            self.scrollbar_to(p);
+        } else if self.dragging_text {
+            // Keep selecting above / below the text by clamping into it.
+            let t = g.text;
+            let y = f32::from(p.y).clamp(wd::y(&t), wd::y(&t) + wd::h(&t) - 1.0);
+            let x = f32::from(p.x).clamp(wd::x(&t), wd::x(&t) + wd::w(&t) - 1.0);
+            if let Some(off) = self.text_offset_from_pos(point(px(x), px(y)), t, g.cw, g.rh) {
+                if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some(off);
+                }
+                self.sel_head = Some(off);
+            }
+        }
     }
 
-    fn status_text(&self) -> String {
+    pub fn mouse_up(&mut self) {
+        self.dragging_bar = false;
+        self.dragging_text = false;
+    }
+
+    fn scrollbar_to(&mut self, p: Point<Pixels>) {
+        let t = self.geo.track;
+        let thumb_h = 24.0f32.min(wd::h(&t));
+        let f = ((f32::from(p.y) - wd::y(&t) - thumb_h / 2.0) / (wd::h(&t) - thumb_h).max(1.0)).clamp(0.0, 1.0);
+        self.goto_fraction(f);
+    }
+
+    /// Mouse wheel: `dy` pixels (positive = towards the start).
+    pub fn wheel(&mut self, dy: f32) {
+        if self.mode == Mode::Image {
+            self.wheel_acc += dy;
+            if self.wheel_acc.abs() > 40.0 {
+                let d = if self.wheel_acc > 0.0 { 1 } else { -1 };
+                self.wheel_acc = 0.0;
+                let area = self.geo.area;
+                if let Some(img) = &mut self.image {
+                    if img.zoom == 0.0 && img.size[0] > 0 {
+                        let fit = (wd::w(&area) / img.size[0] as f32)
+                            .min(wd::h(&area) / img.size[1].max(1) as f32)
+                            .min(1.0);
+                        img.zoom = fit * img.size[0] as f32 / img.orig[0].max(1) as f32;
+                    }
+                }
+                self.zoom(d);
+            }
+            return;
+        }
+        let rh = self.geo.rh.max(1.0);
+        self.wheel_acc += dy;
+        let steps = (self.wheel_acc / rh).trunc();
+        if steps != 0.0 {
+            self.wheel_acc -= steps * rh;
+            if steps > 0.0 {
+                self.up(steps as usize);
+            } else {
+                self.down((-steps) as usize);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ painting
+
+    /// Whether an image is still being decoded (the window keeps redrawing).
+    pub fn loading(&self) -> bool {
+        self.image.as_ref().is_some_and(|i| i.rx.is_some())
+    }
+
+    pub fn status_text(&self) -> String {
         let len = self.total_len().max(1);
         let pct = if self.mode == Mode::Image {
             0.0
@@ -1049,169 +1154,35 @@ impl Viewer {
         }
     }
 
-    fn menu(&mut self, ui: &mut Ui) {
-        ui.menu_button("File", |ui| {
-            if ui.add(egui::Button::new("Next file").shortcut_text("N")).clicked() {
-                self.sibling(1);
-            }
-            if ui.add(egui::Button::new("Previous file").shortcut_text("P")).clicked() {
-                self.sibling(-1);
-            }
-            if ui.add(egui::Button::new("Reload").shortcut_text("F2")).clicked() {
-                let m = self.mode;
-                self.load(Some(m));
-            }
-            ui.separator();
-            if ui.add(egui::Button::new("Close").shortcut_text("Esc")).clicked() {
-                self.open = false;
-            }
-        });
-        ui.menu_button("Search", |ui| {
-            if ui.add(egui::Button::new("Find...").shortcut_text("F7")).clicked() {
-                self.find_open = true;
-                self.find_focus = true;
-            }
-            if ui.add(egui::Button::new("Find next").shortcut_text("F3")).clicked() {
-                self.find(false);
-            }
-            if ui
-                .add(egui::Button::new("Find previous").shortcut_text("Shift+F3"))
-                .clicked()
-            {
-                self.find(true);
-            }
-        });
-        ui.menu_button("Options", |ui| {
-            for (m, k) in [
-                (Mode::Text, "1"),
-                (Mode::Binary, "2"),
-                (Mode::Hex, "3"),
-                (Mode::Image, "4"),
-            ] {
-                if ui
-                    .add(egui::Button::new(m.label()).selected(self.mode == m).shortcut_text(k))
-                    .clicked()
-                {
-                    self.set_mode(m);
-                }
-            }
-            ui.separator();
-            if ui
-                .add(egui::Button::new("Wrap lines").selected(self.wrap).shortcut_text("W"))
-                .clicked()
-            {
-                self.wrap = !self.wrap;
-                self.sub = 0;
-            }
-            if ui.add(egui::Button::new("Bigger font").shortcut_text("+")).clicked() {
-                self.zoom(1);
-            }
-            if ui.add(egui::Button::new("Smaller font").shortcut_text("-")).clicked() {
-                self.zoom(-1);
-            }
-        });
-        ui.menu_button("Encoding", |ui| {
-            for e in Enc::ALL {
-                if ui.add(egui::Button::new(e.label()).selected(self.enc == e)).clicked() {
-                    self.set_encoding(e);
-                }
-            }
-        });
-    }
-
-    fn find_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Find:");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.find_text).desired_width(260.0));
-            if self.find_focus && !r.has_focus() {
-                r.request_focus();
-            }
-            if r.gained_focus() {
-                self.find_focus = true;
-            }
-            if r.changed() {
-                self.last_match = None;
-            }
-            ui.checkbox(&mut self.find_case, "Case sensitive");
-            ui.checkbox(&mut self.find_hex, "Hex");
-            if ui.button("Find next (F3)").clicked() {
-                self.find(false);
-            }
-            if ui.button("Previous (Shift+F3)").clicked() {
-                self.find(true);
-            }
-            if ui.button("Close").clicked() {
-                self.find_open = false;
-                self.find_focus = false;
-            }
-        });
-    }
-
-    fn paint(&mut self, ui: &mut Ui, rect: Rect, colors: &Colors, interactive: bool) {
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, colors.viewer_bg);
-        let id = ui.scope_id().with(("viewer_area", self.id));
-        let resp = ui.interact(rect, id, Sense::click_and_drag());
-        if interactive && resp.clicked() {
-            self.find_focus = false;
-        }
-
-        if let Some(err) = &self.error {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                err,
-                FontId::proportional(14.0),
-                colors.selected_text,
-            );
+    /// Paint the content into `b`: text / binary / hex / image, and a scrollbar.
+    pub fn paint(&mut self, b: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::App, colors: &Colors) {
+        wd::fill_rect(window, b, colors.viewer_bg);
+        self.geo.area = b;
+        if let Some(err) = self.error.clone() {
+            wd::text_centered(window, cx, &err, b, &wd::ui_font(), 14.0, colors.selected_text);
             return;
         }
-
         if self.mode == Mode::Image {
-            self.paint_image(ui, rect, colors);
+            self.geo.track = Bounds::default();
+            self.paint_image(b, window, cx, colors);
             return;
         }
-
-        let font = FontId::monospace(self.font_size);
-        let (cw, rh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
-        let rh = rh.max(1.0);
+        let font = wd::mono_font();
+        let fs = self.font_size;
+        let cw = wd::char_width(window, &font, fs, 'M').max(1.0);
+        let rh = (fs * 1.3).round().max(1.0);
         let sb_w = 12.0;
-        let text_rect = Rect::from_min_max(
-            rect.min + Vec2::new(4.0, 2.0),
-            Pos2::new(rect.max.x - sb_w - 2.0, rect.max.y),
+        let text_rect = rect(
+            wd::x(&b) + 4.0,
+            wd::y(&b) + 2.0,
+            wd::w(&b) - sb_w - 6.0,
+            wd::h(&b) - 2.0,
         );
-        self.rows = ((text_rect.height() / rh).floor() as usize).max(1);
-        self.cols = ((text_rect.width() / cw.max(1.0)).floor() as usize).max(8);
-        if interactive && self.mode == Mode::Text {
-            if resp.clicked() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    if let Some(off) = self.text_offset_from_pos(p, text_rect, cw, rh) {
-                        self.sel_anchor = Some(off);
-                        self.sel_head = Some(off);
-                    }
-                } else {
-                    self.clear_selection();
-                }
-            }
-            if resp.drag_started() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    if let Some(off) = self.text_offset_from_pos(p, text_rect, cw, rh) {
-                        self.sel_anchor = Some(off);
-                        self.sel_head = Some(off);
-                    }
-                }
-            }
-            if resp.dragged() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    if let Some(off) = self.text_offset_from_pos(p, text_rect, cw, rh) {
-                        if self.sel_anchor.is_none() {
-                            self.sel_anchor = Some(off);
-                        }
-                        self.sel_head = Some(off);
-                    }
-                }
-            }
-        }
+        self.rows = ((wd::h(&text_rect) / rh).floor() as usize).max(1);
+        self.cols = ((wd::w(&text_rect) / cw).floor() as usize).max(8);
+        self.geo.text = text_rect;
+        self.geo.cw = cw;
+        self.geo.rh = rh;
         let new_bpr = match self.mode {
             Mode::Hex => {
                 let avail = self.cols;
@@ -1230,67 +1201,47 @@ impl Viewer {
             self.bpr = new_bpr;
             self.top = (self.top / self.bpr) * self.bpr;
         }
-
-        // Mouse wheel
-        if resp.hovered() || resp.contains_pointer() {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            if dy != 0.0 {
-                self.wheel_acc += dy;
-                let steps = (self.wheel_acc / rh).trunc();
-                if steps != 0.0 {
-                    self.wheel_acc -= steps * rh;
-                    if steps > 0.0 {
-                        self.up(steps as usize);
-                    } else {
-                        self.down((-steps) as usize);
-                    }
-                }
-            }
-        }
-
         let hl = colors.highlight_bg;
-        match self.mode {
-            Mode::Text => self.paint_text(&painter, text_rect, &font, cw, rh, colors, hl),
-            Mode::Binary => self.paint_binary(&painter, text_rect, &font, cw, rh, colors, hl),
-            Mode::Hex => self.paint_hex(&painter, text_rect, &font, cw, rh, colors, hl),
+        let p = Painter {
+            r: text_rect,
+            font,
+            fs,
+            cw,
+            rh,
+            colors: *colors,
+            hl,
+        };
+        wd::clipped(window, text_rect, |window| match self.mode {
+            Mode::Text => self.paint_text(&p, window, cx),
+            Mode::Binary => self.paint_binary(&p, window, cx),
+            Mode::Hex => self.paint_hex(&p, window, cx),
             Mode::Image => {}
-        }
+        });
 
         // Scrollbar
-        let track = Rect::from_min_max(Pos2::new(rect.max.x - sb_w, rect.min.y), rect.max);
-        painter.rect_filled(track, 0.0, colors.column_bg);
+        let track = rect(wd::x(&b) + wd::w(&b) - sb_w, wd::y(&b), sb_w, wd::h(&b));
+        self.geo.track = track;
+        wd::fill_rect(window, track, colors.column_bg);
         let len = self.total_len().max(1) as f32;
         let frac = (self.top as f32 / len).clamp(0.0, 1.0);
-        let thumb_h = 24.0f32.min(track.height());
-        let ty = track.min.y + frac * (track.height() - thumb_h);
-        let thumb = Rect::from_min_size(Pos2::new(track.min.x + 2.0, ty), Vec2::new(sb_w - 4.0, thumb_h));
-        painter.rect_filled(thumb, CornerRadius::same(3), colors.border);
-        let sb_resp = ui.interact(track, id.with("sb"), Sense::click_and_drag());
-        if sb_resp.dragged() || sb_resp.clicked() {
-            if let Some(p) = sb_resp.interact_pointer_pos() {
-                let f = ((p.y - track.min.y - thumb_h / 2.0) / (track.height() - thumb_h).max(1.0)).clamp(0.0, 1.0);
-                self.goto_fraction(f);
-            }
-        }
+        let thumb_h = 24.0f32.min(wd::h(&track));
+        let ty = wd::y(&track) + frac * (wd::h(&track) - thumb_h);
+        wd::fill_rounded(
+            window,
+            rect(wd::x(&track) + 2.0, ty, sb_w - 4.0, thumb_h),
+            3.0,
+            colors.border,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_text(
-        &mut self,
-        painter: &egui::Painter,
-        r: Rect,
-        font: &FontId,
-        cw: f32,
-        rh: f32,
-        colors: &Colors,
-        hl: Color32,
-    ) {
+    fn paint_text(&mut self, p: &Painter, window: &mut Window, cx: &mut gpui::App) {
         let t = self.text();
         let len = t.len();
         let mut s = self.top.min(len);
         let mut sub = self.sub;
         let mut row = 0usize;
         let cols = self.cols.max(1);
+        let (r, cw, rh) = (p.r, p.cw, p.rh);
         while row < self.rows {
             let (end, next) = line_end(t, s);
             let chars = self.line_chars(s, end);
@@ -1324,40 +1275,20 @@ impl Viewer {
                 if row >= self.rows {
                     break;
                 }
-                let y = r.min.y + row as f32 * rh;
-                if let Some((sa, sb)) = scols {
-                    let x0 = sa.max(a);
-                    let x1 = sb.min(if self.wrap { b } else { self.hscroll + cols });
-                    if x1 > x0 {
-                        let rx = r.min.x + (x0 - a) as f32 * cw;
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(rx, y), Vec2::new((x1 - x0) as f32 * cw, rh)),
-                            0.0,
-                            colors.cursor_bg.gamma_multiply(0.75),
-                        );
-                    }
-                }
-                if let Some((ma, mb)) = mcols {
-                    let x0 = ma.max(a);
-                    let x1 = mb.min(if self.wrap { b } else { self.hscroll + cols });
-                    if x1 > x0 {
-                        let rx = r.min.x + (x0 - a) as f32 * cw;
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(rx, y), Vec2::new((x1 - x0) as f32 * cw, rh)),
-                            0.0,
-                            hl,
-                        );
+                let y = wd::y(&r) + row as f32 * rh;
+                for (range, color) in [(scols, p.colors.selection_bg), (mcols, p.hl)] {
+                    if let Some((sa, sb)) = range {
+                        let x0 = sa.max(a);
+                        let x1 = sb.min(if self.wrap { b } else { self.hscroll + cols });
+                        if x1 > x0 {
+                            let rx = wd::x(&r) + (x0 - a) as f32 * cw;
+                            wd::fill_rect(window, rect(rx, y, (x1 - x0) as f32 * cw, rh), color);
+                        }
                     }
                 }
                 if b > a {
                     let s: String = chars[a..b].iter().collect();
-                    painter.text(
-                        Pos2::new(r.min.x, y),
-                        Align2::LEFT_TOP,
-                        s,
-                        font.clone(),
-                        colors.viewer_text,
-                    );
+                    p.row(window, cx, &s, wd::x(&r), y, p.colors.viewer_text);
                 }
                 row += 1;
             }
@@ -1368,82 +1299,54 @@ impl Viewer {
             s = next;
         }
         if len == 0 {
-            painter.text(r.min, Align2::LEFT_TOP, "(empty file)", font.clone(), colors.viewer_dim);
+            p.row(window, cx, "(empty file)", wd::x(&r), wd::y(&r), p.colors.viewer_dim);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_binary(
-        &mut self,
-        painter: &egui::Painter,
-        r: Rect,
-        font: &FontId,
-        cw: f32,
-        rh: f32,
-        colors: &Colors,
-        hl: Color32,
-    ) {
+    fn paint_binary(&mut self, p: &Painter, window: &mut Window, cx: &mut gpui::App) {
         let data = self.raw.bytes();
         let bpr = self.bpr;
+        let (r, cw, rh) = (p.r, p.cw, p.rh);
         for row in 0..self.rows {
             let off = self.top + row * bpr;
             if off >= data.len() {
                 break;
             }
             let end = (off + bpr).min(data.len());
-            let y = r.min.y + row as f32 * rh;
+            let y = wd::y(&r) + row as f32 * rh;
             if let Some((ms, me)) = self.last_match {
                 let a = ms.max(off);
                 let b = me.min(end);
                 if b > a {
-                    let x = r.min.x + (a - off) as f32 * cw;
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(x, y), Vec2::new((b - a) as f32 * cw, rh)),
-                        0.0,
-                        hl,
-                    );
+                    let x = wd::x(&r) + (a - off) as f32 * cw;
+                    wd::fill_rect(window, rect(x, y, (b - a) as f32 * cw, rh), p.hl);
                 }
             }
             let s: String = data[off..end].iter().map(|b| self.char_table[*b as usize]).collect();
-            painter.text(
-                Pos2::new(r.min.x, y),
-                Align2::LEFT_TOP,
-                s,
-                font.clone(),
-                colors.viewer_text,
-            );
+            p.row(window, cx, &s, wd::x(&r), y, p.colors.viewer_text);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn paint_hex(
-        &mut self,
-        painter: &egui::Painter,
-        r: Rect,
-        font: &FontId,
-        cw: f32,
-        rh: f32,
-        colors: &Colors,
-        hl: Color32,
-    ) {
+    fn paint_hex(&mut self, p: &Painter, window: &mut Window, cx: &mut gpui::App) {
         let data = self.raw.bytes();
         let bpr = self.bpr;
         let half = bpr / 2;
         let hex_col = |j: usize| 10 + j * 3 + if j >= half { 1 } else { 0 };
         let asc_col = |j: usize| 10 + bpr * 3 + 2 + j;
+        let (r, cw, rh) = (p.r, p.cw, p.rh);
         for row in 0..self.rows {
             let off = self.top + row * bpr;
             if off >= data.len() && !(off == 0 && data.is_empty()) {
                 break;
             }
             let end = (off + bpr).min(data.len());
-            let y = r.min.y + row as f32 * rh;
+            let y = wd::y(&r) + row as f32 * rh;
             if let Some((ms, me)) = self.last_match {
                 for i in ms.max(off)..me.min(end) {
                     let j = i - off;
                     for (c, w) in [(hex_col(j), 2.0), (asc_col(j), 1.0)] {
-                        let x = r.min.x + c as f32 * cw;
-                        painter.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w * cw, rh)), 0.0, hl);
+                        let x = wd::x(&r) + c as f32 * cw;
+                        wd::fill_rect(window, rect(x, y, w * cw, rh), p.hl);
                     }
                 }
             }
@@ -1462,97 +1365,75 @@ impl Viewer {
             for b in &data[off..end] {
                 line.push(self.char_table[*b as usize]);
             }
-            painter.text(
-                Pos2::new(r.min.x, y),
-                Align2::LEFT_TOP,
-                &line[..10],
-                font.clone(),
-                colors.viewer_dim,
-            );
-            painter.text(
-                Pos2::new(r.min.x + 10.0 * cw, y),
-                Align2::LEFT_TOP,
-                &line[10..],
-                font.clone(),
-                colors.viewer_text,
-            );
+            p.row(window, cx, &line[..10], wd::x(&r), y, p.colors.viewer_dim);
+            p.row(window, cx, &line[10..], wd::x(&r) + 10.0 * cw, y, p.colors.viewer_text);
             if data.is_empty() {
                 break;
             }
         }
     }
 
-    fn paint_image(&mut self, ui: &mut Ui, rect: Rect, colors: &Colors) {
-        let painter = ui.painter_at(rect);
+    fn paint_image(&mut self, b: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::App, colors: &Colors) {
         let Some(img) = &mut self.image else { return };
         if let Some(rx) = &img.rx {
             if let Ok(res) = rx.try_recv() {
                 match res {
-                    Ok((ci, orig)) => {
-                        img.tex = Some(ui.ctx().load_texture(
-                            format!("viewer-image-{}", self.id),
-                            ci,
-                            TextureOptions::LINEAR,
-                        ));
+                    Ok((tex, size, orig)) => {
+                        img.tex = Some(tex);
+                        img.size = size;
                         img.orig = orig;
                     }
                     Err(e) => img.error = Some(e),
                 }
                 img.rx = None;
-            } else {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
             }
         }
+        let font = wd::ui_font();
         if let Some(e) = &img.error {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                format!("Cannot show image: {e}\nPress 1 for text, 3 for hex."),
-                FontId::proportional(14.0),
-                colors.selected_text,
-            );
+            let msg = format!("Cannot show image: {e}\nPress 1 for text, 3 for hex.");
+            wd::text_centered(window, cx, &msg, b, &font, 14.0, colors.selected_text);
             return;
         }
-        let Some(tex) = &img.tex else {
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "Loading image…",
-                FontId::proportional(14.0),
-                colors.viewer_dim,
-            );
+        let Some(tex) = img.tex.clone() else {
+            wd::text_centered(window, cx, "Loading image…", b, &font, 14.0, colors.viewer_dim);
             return;
         };
-        let ts = tex.size_vec2();
+        let (tw, th) = (img.size[0].max(1) as f32, img.size[1].max(1) as f32);
         let scale = if img.zoom == 0.0 {
-            (rect.width() / ts.x).min(rect.height() / ts.y).min(1.0)
+            (wd::w(&b) / tw).min(wd::h(&b) / th).min(1.0)
         } else {
-            img.zoom * img.orig[0].max(1) as f32 / ts.x.max(1.0)
+            img.zoom * img.orig[0].max(1) as f32 / tw
         };
-        let size = ts * scale;
-        let r = Rect::from_center_size(rect.center(), size);
-        painter.image(
-            tex.id(),
-            r,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
+        // `paint_image` works in device pixels relative to the scale factor; the
+        // image bounds below are logical pixels like everything else.
+        let (w, h) = (tw * scale, th * scale);
+        let r = rect(
+            wd::x(&b) + (wd::w(&b) - w) / 2.0,
+            wd::y(&b) + (wd::h(&b) - h) / 2.0,
+            w,
+            h,
         );
-        painter.rect_stroke(r, 0.0, Stroke::new(1.0, colors.border), StrokeKind::Outside);
-        // wheel zoom
-        let dy = ui.input(|i| i.smooth_scroll_delta.y);
-        if dy != 0.0 && ui.rect_contains_pointer(rect) {
-            self.wheel_acc += dy;
-            if self.wheel_acc.abs() > 40.0 {
-                let d = if self.wheel_acc > 0.0 { 1 } else { -1 };
-                self.wheel_acc = 0.0;
-                if let Some(img) = &mut self.image {
-                    if img.zoom == 0.0 {
-                        img.zoom = scale * ts.x / img.orig[0].max(1) as f32;
-                    }
-                }
-                self.zoom(d);
-            }
-        }
+        wd::clipped(window, b, |window| {
+            let _ = window.paint_image(r, r, Default::default(), tex, 0, false);
+        });
+        wd::stroke_rect(window, r, 1.0, colors.border);
+    }
+}
+
+/// Font and geometry for painting one frame of text.
+struct Painter {
+    r: Bounds<Pixels>,
+    font: gpui::Font,
+    fs: f32,
+    cw: f32,
+    rh: f32,
+    colors: Colors,
+    hl: Hsla,
+}
+
+impl Painter {
+    fn row(&self, window: &mut Window, cx: &mut gpui::App, s: &str, x: f32, y: f32, color: Hsla) {
+        wd::text(window, cx, s, x, y, self.rh, &self.font, self.fs, color);
     }
 }
 
@@ -1944,17 +1825,59 @@ mod tests {
         v.wrap = false;
         v.rows = 10;
         v.cols = 80;
-        let r = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(800.0, 200.0));
+        let r = rect(0.0, 0.0, 800.0, 200.0);
+        let at = |x: f32, y: f32| point(px(x), px(y));
         assert_eq!(
-            v.text_offset_from_pos(Pos2::new(2.2, 0.1), r, 1.0, 1.0),
+            v.text_offset_from_pos(at(2.2, 0.1), r, 1.0, 1.0),
             Some(2),
             "first row uses horizontal position"
         );
         assert_eq!(
-            v.text_offset_from_pos(Pos2::new(1.0, 1.1), r, 1.0, 1.0),
+            v.text_offset_from_pos(at(1.0, 1.1), r, 1.0, 1.0),
             Some(6),
             "second row maps after newline"
         );
+    }
+
+    #[test]
+    fn keys_switch_modes_scroll_and_close() {
+        let (_d, mut v) = viewer_for(&numbered_lines(100), "n.txt");
+        let k = |key| KeyPress {
+            key,
+            mods: crate::keys::Modifiers::NONE,
+            text: None,
+        };
+        assert_eq!(v.key(&k(Key::Num3), false), ViewerKey::Handled);
+        assert_eq!(v.mode, Mode::Hex);
+        v.key(&k(Key::Num1), false);
+        assert_eq!(v.mode, Mode::Text);
+        v.key(&k(Key::ArrowDown), false);
+        assert_eq!(top_line(&v), "line 1");
+        v.key(&k(Key::W), false);
+        assert!(v.wrap);
+        v.key(&k(Key::F7), false);
+        assert!(v.find_open);
+        assert_eq!(
+            v.key(&k(Key::Escape), true),
+            ViewerKey::Handled,
+            "Esc closes the find bar first"
+        );
+        assert!(!v.find_open);
+        assert_eq!(v.key(&k(Key::Escape), false), ViewerKey::Close);
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_selection() {
+        let (_d, mut v) = viewer_for(b"hello world\n", "a.txt");
+        v.sel_anchor = Some(0);
+        v.sel_head = Some(5);
+        let ctrl_c = KeyPress {
+            key: Key::C,
+            mods: crate::keys::Modifiers::CTRL,
+            text: None,
+        };
+        assert_eq!(v.key(&ctrl_c, false), ViewerKey::Copy("hello".into()));
+        assert!(v.status.contains("5 byte"));
     }
 
     #[test]
